@@ -395,9 +395,26 @@ pub fn parse(tokens: &[Token]) -> Vec<ASTNode> {
                 };
                 match resolved.and_then(|p| std::fs::read_to_string(p).ok()) {
                     Some(lib_source) => {
+                        let stem = std::path::Path::new(&lib_path)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("lib")
+                            .to_string();
                         let sub_tokens = tokenize(&lib_source);
                         let sub_nodes = parse(&sub_tokens);
-                        statements.extend(sub_nodes);
+                        for node in sub_nodes {
+                            match node {
+                                ASTNode::Func { name, params, body, is_inline } => {
+                                    statements.push(ASTNode::Func {
+                                        name: format!("{}_{}", stem, name),
+                                        params,
+                                        body,
+                                        is_inline,
+                                    });
+                                }
+                                other => statements.push(other),
+                            }
+                        }
                     }
                     None => {
                         eprintln!("[ERROR] Cannot read library '{lib_path}'");

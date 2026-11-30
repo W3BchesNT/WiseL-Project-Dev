@@ -3,6 +3,8 @@
     WVAR bytesWritten, i32, ?
     readln_buf rb 256
     readln_count dd 0
+    str_buf rb 256
+    str_buf_len dq 0
     newline_buf db 13, 10
 }
 
@@ -17,30 +19,27 @@
     ReadConsoleA
 }
 
-inline print_str(s: str) {
+fn print_str(s: str) {
     asm {
-        mov rcx, -11
-        call qword [GetStdHandle]
-        mov rcx, rax
-        mov rdx, {s}
-        mov r8, {s}_len
-        lea r9, [bytesWritten]
-        mov qword [rsp+32], 0
-        call qword [WriteConsoleA]
-    }
-}
+        push rbx
+        push rsi
+        sub rsp, 72
 
-inline print_readln_str() {
-    asm {
+        mov rbx, rcx
+        mov rsi, rdx
+
         mov rcx, -11
         call qword [GetStdHandle]
         mov rcx, rax
-        lea rdx, [readln_buf]
-        mov r8d, [readln_count]
-        sub r8d, 2
+        mov rdx, rbx
+        mov r8, rsi
         lea r9, [bytesWritten]
         mov qword [rsp+32], 0
         call qword [WriteConsoleA]
+
+        add rsp, 72
+        pop rsi
+        pop rbx
     }
 }
 
@@ -48,7 +47,7 @@ fn print_int(n: i32) {
     asm {
         push rbx
         push rdi
-        sub rsp, 64
+        sub rsp, 88
 
         mov r10d, ecx
         mov rcx, -11
@@ -56,47 +55,69 @@ fn print_int(n: i32) {
         mov rbx, rax
 
         mov eax, r10d
+        xor r11d, r11d
+        test eax, eax
+        jns @f
+        neg eax
+        mov r11d, 1
+    @@:
         lea rdi, [rsp + 63]
         mov ecx, 10
-    .print_int_loop:
+    @@:
         xor edx, edx
         div ecx
         add dl, '0'
         mov [rdi], dl
         dec rdi
         test eax, eax
-        jnz .print_int_loop
+        jnz @b
+
+        test r11d, r11d
+        jz @f
+        mov byte [rdi], '-'
+        dec rdi
+    @@:
         inc rdi
 
         mov rcx, rbx
         mov rdx, rdi
         lea r8, [rsp + 64]
         sub r8, rdi
-        lea r9, [bytesWritten]
+        lea r9, [rsp + 48]
         mov qword [rsp + 32], 0
         call qword [WriteConsoleA]
 
-        add rsp, 64
+        add rsp, 88
         pop rdi
         pop rbx
     }
 }
 
-
-inline endline() {
+fn endline() {
     asm {
+        sub rsp, 72
+        mov byte [rsp+48], 10
         mov rcx, -11
         call qword [GetStdHandle]
         mov rcx, rax
-        lea rdx, [newline_buf]
-        mov r8, 2
-        lea r9, [bytesWritten]
+        lea rdx, [rsp+48]
+        mov r8, 1
+        lea r9, [rsp+56]
         mov qword [rsp+32], 0
         call qword [WriteConsoleA]
+        add rsp, 72
     }
 }
 
-inline readln_str() {
+fn Exit() {
+    asm {
+        sub rsp, 40
+        xor rcx, rcx
+        call qword [ExitProcess]
+    }
+}
+
+fn readln_str() {
     asm {
         sub rsp, 40
         mov rcx, -10
@@ -108,13 +129,18 @@ inline readln_str() {
         mov qword [rsp+32], 0
         call qword [ReadConsoleA]
         add rsp, 40
-        lea rax, [readln_buf]
-        mov edx, [readln_count]
-        sub rdx, 2
+        lea rsi, [readln_buf]
+        lea rdi, [str_buf]
+        mov ecx, [readln_count]
+        sub ecx, 2
+        mov [str_buf_len], rcx
+        rep movsb
+        lea rax, [str_buf]
+        mov rdx, [str_buf_len]
     }
 }
 
-inline readln_int() {
+fn readln_int() {
     asm {
         sub rsp, 40
         mov rcx, -10
@@ -142,25 +168,5 @@ inline readln_int() {
         inc rdi
         jmp .readln_int_loop
     .readln_int_done:
-    }
-}
-
-inline GetStdHandle() {
-    asm {
-        invoke GetStdHandle, -11
-        WSTORE hStdOut, t0_64
-    }
-}
-
-inline Exit() {
-    asm {
-        invoke ExitProcess, 0
-    }
-}
-
-inline WindowsShadowSpace() {
-    asm {
-        and rsp, -16
-        sub rsp, 48
     }
 }

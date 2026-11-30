@@ -1,0 +1,28 @@
+@target="Windows" {
+    UseLib "library/windows/winlib.wlib"
+}
+@target="Linux" {
+    UseLib "library/linux/unilib.wlib"
+}
+
+let a: i32 = 10
+let b: i32 = 20
+let hello_msg: str = "Hello, WiseL!\n"
+
+fn main() {
+    @target="Windows" {
+        WindowsShadowSpace()
+        let a: i32 = 10
+        let hello_msg: str = "Hello, MiseL!\n"
+        let hStdOut: any = GetStdHandle(-11)
+        let bytesWritten: i32 = 0
+        WriteConsoleA(hStdOut, hello_msg, hello_msg_len, bytesWritten)
+        WriteConsoleA(hStdOut, hello_msg, hello_msg_len, bytesWritten)
+        ExitProcess()
+    }
+    @target="Linux" {
+        syscall(1, 1, hello_msg, hello_msg_len)
+        syscall(1, 1, hello_msg, hello_msg_len)
+        Exit()
+    }
+}

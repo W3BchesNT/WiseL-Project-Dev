@@ -32,10 +32,18 @@ pub fn handle_string_literals(
     let mut is_escaped: bool = false;
     let mut string_literal = String::new();
     while let Some((_, next_char)) = chars.next() {
-        if is_escaped { is_escaped = false }
-        else if next_char == '\\' { is_escaped = true }
-        // Do not save a literal quote into the string literal
-        else if next_char == literal_quote { break }
+        if is_escaped {
+            is_escaped = false;
+            match next_char {
+                'n' => string_literal.push('\n'),
+                't' => string_literal.push('\t'),
+                '\\' => string_literal.push('\\'),
+                other => { string_literal.push('\\'); string_literal.push(other); }
+            }
+            continue;
+        }
+        if next_char == '\\' { is_escaped = true; continue; }
+        if next_char == literal_quote { break; }
         string_literal.push(next_char);
     }
 

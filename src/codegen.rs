@@ -57,6 +57,7 @@ struct Ctx<'a> {
     globals: &'a HashMap<String, String>,
     strings: &'a mut StringLiterals,
     epilogue_label: String,
+    current_func: String,
 }
 
 impl<'a> Ctx<'a> {
@@ -77,20 +78,42 @@ impl<'a> Ctx<'a> {
         self.asm.push_str(&format!("{}:\n", name));
     }
 
-    // [CTX] RU: Сырой текст без отступа
+    // [CTX] RU: Сырой текст
     fn raw(&mut self, s: &str) {
         self.asm.push_str(s);
     }
 
-    // [CTX] RU: Определение типа переменной: локальная, затем глобальная
+    // [CTX] RU: Определение типа переменной
     fn lookup_var_type(&self, name: &str) -> Option<String> {
+        // local
         if let Some(lv) = self.local_vars.get(name) {
             return Some(lv.ty.clone());
         }
+        // global
         if let Some(ty) = self.globals.get(name) {
             return Some(ty.clone());
         }
         None
+    }
+}
+
+// [ABI] RU: Регистр аргумента по слоту; None — аргумент уходит на стек
+fn abi_arg_reg(platform: TargetPlatform, slot: usize) -> Option<&'static str> {
+    let regs: &'static [&'static str] = match platform {
+        TargetPlatform::Linux => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
+        TargetPlatform::Windows => &["rcx", "rdx", "r8", "r9"],
+    };
+    regs.get(slot).copied()
+}
+
+// [ABI] RU: 32-битное имя регистра
+fn reg32(reg: &str) -> &str {
+    match reg {
+        "rax" => "eax", "rbx" => "ebx", "rcx" => "ecx", "rdx" => "edx",
+        "rsi" => "esi", "rdi" => "edi", "rbp" => "ebp", "rsp" => "esp",
+        "r8" => "r8d", "r9" => "r9d", "r10" => "r10d", "r11" => "r11d",
+        "r12" => "r12d", "r13" => "r13d", "r14" => "r14d", "r15" => "r15d",
+        r => r,
     }
 }
 
@@ -119,19 +142,23 @@ fn flatten_ast(ast: &[ASTNode], current_platform: TargetPlatform) -> Vec<ASTNode
 
 // [COLLECT] RU: Поиск inline-функции по имени
 fn find_inline_func<'a>(name: &str, inline_funcs: &'a [InlineFunc]) -> Option<&'a InlineFunc> {
-    inline_funcs.iter().find(|f| f.name == name)
+    inline_funcs
+        .iter()
+        .find(|f| f.name == name)
+        .or_else(|| {
+            let suffix = format!("_{}", name);
+            inline_funcs.iter().find(|f| f.name.ends_with(&suffix))
+        })
 }
 
-// [EXPR] RU: Приведение аргумента вызова к ASM-Операнду с проверкой типа параметра.
-fn size_prefix(ty: &str) -> &'static str {
-    match ty {
-        "i32" | "u32" | "f32" => "dword",
-        _ => "qword",
-    }
-}
-
-// [EXPR] RU: Приведение аргумента вызова к ASM-Операнду с проверкой типа параметра.
+// [EXPR] RU: Приведение аргумента inline-вызова к ASM-Операнду с проверкой типа параметра.
 fn resolve_arg(ctx: &mut Ctx, arg: &Expr, param_ty: &str, func_name: &str) -> String {
+    let size_prefix = |ty: &str| -> &'static str {
+        match ty {
+            "i32" | "u32" | "f32" => "dword",
+            _ => "qword",
+        }
+    };
 
     match (param_ty, arg) {
         ("any", Expr::Ident(name)) => {
@@ -158,10 +185,7 @@ fn resolve_arg(ctx: &mut Ctx, arg: &Expr, param_ty: &str, func_name: &str) -> St
                     "[ERROR.CODEGEN]: variable `{}` has type `{}`, expected `str`",
                     name, ty
                 ),
-                None => panic!(
-                    "[ERROR.CODEGEN]: unknown variable `{}`",
-                    name
-                ),
+                None => panic!("[ERROR.CODEGEN]: unknown variable `{}`", name),
             }
         }
         ("str", Expr::String(s)) => ctx.strings.intern(func_name, s),
@@ -184,10 +208,7 @@ fn resolve_arg(ctx: &mut Ctx, arg: &Expr, param_ty: &str, func_name: &str) -> St
                     "[ERROR.CODEGEN]: variable `{}` has type `{}`, expected `i32`",
                     name, ty
                 ),
-                None => panic!(
-                    "[ERROR.CODEGEN]: unknown variable `{}`",
-                    name
-                ),
+                None => panic!("[ERROR.CODEGEN]: unknown variable `{}`", name),
             }
         }
         ("i32", other) => panic!(
@@ -208,7 +229,9 @@ fn emit_arg_to_reg(ctx: &mut Ctx, target_reg: &str, arg: &Expr) {
         }
         Expr::FloatNumber(_n) => {}
         Expr::IntegerNumber(n) => ctx.line(&format!("mov {}, {}", target_reg, n)),
-        Expr::String(s) => ctx.line(&format!("mov {}, '{}'", target_reg, s)),
+        Expr::String(_) => panic!(
+            "[ERROR.CODEGEN]: string literal must be resolved before emit_arg_to_reg"
+        ),
         Expr::Call { name, args } => {
             emit_call(ctx, name, args);
             let src = if target_reg.starts_with('e') || target_reg.ends_with('d') {
@@ -227,6 +250,7 @@ fn emit_arg_to_reg(ctx: &mut Ctx, target_reg: &str, arg: &Expr) {
                 let reg = if lv.ty == "i32" {
                     match target_reg {
                         "rax" | "eax" => "eax",
+                        "rbx" | "ebx" => "ebx",
                         "rdi" | "edi" => "edi",
                         "rsi" | "esi" => "esi",
                         "rdx" | "edx" => "edx",
@@ -238,6 +262,7 @@ fn emit_arg_to_reg(ctx: &mut Ctx, target_reg: &str, arg: &Expr) {
                 } else {
                     match target_reg {
                         "eax" | "rax" => "rax",
+                        "ebx" | "rbx" => "rbx",
                         "edi" | "rdi" => "rdi",
                         "esi" | "rsi" => "rsi",
                         "edx" | "rdx" => "rdx",
@@ -249,18 +274,7 @@ fn emit_arg_to_reg(ctx: &mut Ctx, target_reg: &str, arg: &Expr) {
                 };
                 ctx.line(&format!("mov {}, [rbp - {}]", reg, offset + 8));
             } else {
-                let reg_32 = match target_reg {
-                    "rax" | "eax" => "eax",
-                    "rcx" | "ecx" => "ecx",
-                    "rdx" | "edx" => "edx",
-                    "rbx" | "ebx" => "ebx",
-                    "rsi" | "esi" => "esi",
-                    "rdi" | "edi" => "edi",
-                    "r8" | "r8d" => "r8d",
-                    "r9" | "r9d" => "r9d",
-                    _ => target_reg,
-                };
-                ctx.line(&format!("mov {}, [{}]", reg_32, s));
+                ctx.line(&format!("mov {}, [{}]", reg32(target_reg), s));
             }
         }
     }
@@ -369,21 +383,66 @@ fn emit_call(ctx: &mut Ctx, name: &str, call_args: &[Expr]) {
         return;
     }
 
-    // [STMT] RU: Регистры ABI для Windows, Linux
-    let arg_regs = match ctx.platform {
-        TargetPlatform::Linux => ["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
-        TargetPlatform::Windows => ["rcx", "rdx", "r8", "r9", "rax", "rax"],
-    };
+    let mut slot = 0usize;
+    for a in call_args.iter() {
+        let ptr_reg = match abi_arg_reg(ctx.platform, slot) {
+            Some(r) => r,
+            None => break,
+        };
+        let len_reg = abi_arg_reg(ctx.platform, slot + 1).unwrap_or("rax");
 
-    for (i, a) in call_args.iter().enumerate() {
-        if i >= 6 || (ctx.platform == TargetPlatform::Windows && i >= 4) {
-            break;
+        if let Expr::Ident(var_name) = a {
+            if let Some(lv) = ctx.local_vars.get(var_name) {
+                let lv_offset = lv.offset;
+                let lv_ty = lv.ty.clone();
+                if lv_ty == "i32" {
+                    ctx.line(&format!("mov {}, dword [rbp - {}]", reg32(ptr_reg), lv_offset + 8));
+                    slot += 1;
+                    continue;
+                }
+                if lv_ty == "str" {
+                    ctx.line(&format!("mov {}, [rbp - {}]", ptr_reg, lv_offset + 8));
+                    ctx.line(&format!("mov {}, [rbp - {}]", len_reg, lv_offset + 16));
+                    slot += 2;
+                    continue;
+                }
+            }
+            if let Some(ty) = ctx.globals.get(var_name) {
+                if ty == "i32" || ty == "i64" {
+                    ctx.line(&format!("mov {}, dword [{}]", reg32(ptr_reg), var_name));
+                    slot += 1;
+                    continue;
+                }
+                if ty == "str" || ty == "string" {
+                    ctx.line(&format!("lea {}, [{}]", ptr_reg, var_name));
+                    ctx.line(&format!("mov {}, {}_len", len_reg, var_name));
+                    slot += 2;
+                    continue;
+                }
+            }
         }
-        emit_arg_to_reg(ctx, arg_regs[i], a);
+        if let Expr::String(s) = a {
+            let lit = ctx.strings.intern(&ctx.current_func, s);
+            ctx.line(&format!("lea {}, [{}]", ptr_reg, lit));
+            ctx.line(&format!("mov {}, {}_len", len_reg, lit));
+            slot += 2;
+            continue;
+        }
+        emit_arg_to_reg(ctx, ptr_reg, a);
+        slot += 1;
     }
 
-    if ctx.user_funcs.iter().any(|f| f == name) {
-        ctx.line(&format!("call fn_{}", name));
+    let resolved = ctx
+        .user_funcs
+        .iter()
+        .find(|f| f.as_str() == name)
+        .or_else(|| {
+            let suffix = format!("_{}", name);
+            ctx.user_funcs.iter().find(|f| f.ends_with(&suffix))
+        })
+        .cloned();
+    if let Some(full) = resolved {
+        ctx.line(&format!("call fn_{}", full));
     } else {
         ctx.line(&format!("call {}", name));
     }
@@ -395,8 +454,9 @@ fn emit_let(ctx: &mut Ctx, name: &str, ty: &str, value: &Expr) {
         let offset = ctx.local_vars.get(name).unwrap().offset;
         if ty == "str" {
             if let Expr::String(s) = value {
-                let lit = ctx.strings.intern("main", s);
+                let lit = ctx.strings.intern(&ctx.current_func, s);
                 ctx.line(&format!("lea rax, [{}]", lit));
+                ctx.line(&format!("mov rdx, {}_len", lit));
             } else {
                 emit_arg_to_reg(ctx, "rax", value);
             }
@@ -405,7 +465,7 @@ fn emit_let(ctx: &mut Ctx, name: &str, ty: &str, value: &Expr) {
         } else {
             let target = if ty == "i32" { "eax" } else { "rax" };
             emit_arg_to_reg(ctx, target, value);
-            ctx.line(&format!("mov [rbp - {}], rax", offset + 8));
+            ctx.line(&format!("mov [rbp - {}], {}", offset + 8, target));
         }
         return;
     }
@@ -418,8 +478,9 @@ fn emit_let(ctx: &mut Ctx, name: &str, ty: &str, value: &Expr) {
     if ty == "str" {
         match value {
             Expr::String(s) => {
-                let lit = ctx.strings.intern("main", s);
+                let lit = ctx.strings.intern(&ctx.current_func, s);
                 ctx.line(&format!("lea rax, [{}]", lit));
+                ctx.line(&format!("mov rdx, {}_len", lit));
             }
             _ => emit_arg_to_reg(ctx, "rax", value),
         }
@@ -431,7 +492,8 @@ fn emit_let(ctx: &mut Ctx, name: &str, ty: &str, value: &Expr) {
         offset,
         ty: ty.to_string(),
     });
-    ctx.line(&format!("mov [rbp - {}], rax", offset + 8));
+    let store_reg = if ty == "i32" { "eax" } else { "rax" };
+    ctx.line(&format!("mov [rbp - {}], {}", offset + 8, store_reg));
     if ty == "str" {
         ctx.line(&format!("mov [rbp - {}], rdx", offset + 16));
     }
@@ -509,7 +571,7 @@ fn expr_src(e: &crate::parser::Expr) -> String {
     use crate::parser::Expr;
     match e {
         Expr::Ident(s) => s.clone(),
-        Expr::String(s) => format!("\"{}\"", s),
+        Expr::String(s) => format!("\"{}\"", s.replace('\n', "\\n")),
         Expr::IntegerNumber(n) => n.to_string(),
         Expr::FloatNumber(n) => n.to_string(),
         Expr::Binary { op, left, right } => {
@@ -610,16 +672,38 @@ fn emit_stmt(ctx: &mut Ctx, stmt: &crate::parser::Stmt) {
 
 // [FUNC] RU: Подсчёт количества локальных переменных для выделения стека
 fn count_local_vars(stmts: &[crate::parser::Stmt]) -> usize {
-    stmts.iter().filter(|s| matches!(s, crate::parser::Stmt::Let { .. })).count()
+    let mut n = 0;
+    for s in stmts {
+        match s {
+            crate::parser::Stmt::Let { ty, .. } => n += if ty == "str" { 2 } else { 1 },
+            crate::parser::Stmt::If { then_body, else_body, .. } => {
+                n += count_local_vars(then_body);
+                if let Some(e) = else_body { n += count_local_vars(e); }
+            }
+            crate::parser::Stmt::While { body, .. } => n += count_local_vars(body),
+            crate::parser::Stmt::TargetBlock { stmts, .. } => n += count_local_vars(stmts),
+            _ => {}
+        }
+    }
+    n
 }
 
 // [FUNC] RU: Генератор тела функции
 fn push_func_body(ctx: &mut Ctx, stmts: &[crate::parser::Stmt], params: &[(String, String)]) {
     ctx.local_vars.clear();
     ctx.current_var_index = 0;
-    let total_vars = count_local_vars(stmts) + params.len();
+    let asm_only = stmts.iter().all(|s| matches!(s, crate::parser::Stmt::Asm(_)));
+    let total_vars = count_local_vars(stmts) + if asm_only { 0 } else { params.len() };
     ctx.stack_size = ((total_vars * 8) + 15) & !15;
     ctx.epilogue_label = ctx.new_label("epilogue");
+
+    if asm_only {
+        for stmt in stmts {
+            emit_stmt(ctx, stmt);
+        }
+        ctx.raw("    ret\n");
+        return;
+    }
 
     ctx.raw("    push rbp\n");
     ctx.raw("    mov rbp, rsp\n");
@@ -627,27 +711,30 @@ fn push_func_body(ctx: &mut Ctx, stmts: &[crate::parser::Stmt], params: &[(Strin
         ctx.line(&format!("sub rsp, {}", ctx.stack_size));
     }
 
-    let arg_regs = match ctx.platform {
-        TargetPlatform::Linux => ["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
-        TargetPlatform::Windows => ["rcx", "rdx", "r8", "r9", "rax", "rax"],
-    };
-    for (i, (pname, pty)) in params.iter().enumerate() {
-        if i >= arg_regs.len() { break; }
+    let mut slot = 0usize;
+    for (pname, pty) in params.iter() {
+        let ptr_reg = match abi_arg_reg(ctx.platform, slot) {
+            Some(r) => r,
+            None => break,
+        };
         let offset = ctx.current_var_index * 8;
-        ctx.current_var_index += 1;
+        ctx.current_var_index += if pty == "str" { 2 } else { 1 };
         ctx.local_vars.insert(pname.clone(), LocalVar {
             offset,
             ty: pty.clone(),
         });
-        let reg = if pty == "i32" {
-            match arg_regs[i] {
-                "rdi" => "edi", "rsi" => "esi", "rdx" => "edx", "rcx" => "ecx",
-                "r8" => "r8d", "r9" => "r9d", r => r,
-            }
+        if pty == "i32" {
+            ctx.line(&format!("mov [rbp - {}], {}", offset + 8, reg32(ptr_reg)));
+            slot += 1;
+        } else if pty == "str" {
+            let len_reg = abi_arg_reg(ctx.platform, slot + 1).unwrap_or("rax");
+            ctx.line(&format!("mov [rbp - {}], {}", offset + 8, ptr_reg));
+            ctx.line(&format!("mov [rbp - {}], {}", offset + 16, len_reg));
+            slot += 2;
         } else {
-            arg_regs[i]
-        };
-        ctx.line(&format!("mov [rbp - {}], {}", offset + 8, reg));
+            ctx.line(&format!("mov [rbp - {}], {}", offset + 8, ptr_reg));
+            slot += 1;
+        }
     }
 
     for stmt in stmts {
@@ -668,6 +755,7 @@ fn emit_all_funcs(ctx: &mut Ctx, ast: &[ASTNode]) {
             if *is_inline {
                 continue;
             }
+            ctx.current_func = name.clone();
             match name.as_str() {
                 "main" => {
                     ctx.raw("start:\n");
@@ -692,6 +780,24 @@ fn emit_includes(asm: &mut String, ast: &[ASTNode]) {
     }
 }
 
+// [DATA] RU: Генератор WSTR с поддержкой \n через , 13, 10
+fn emit_wstr(asm: &mut String, name: &str, val: &str) {
+    if !val.contains('\n') {
+        asm.push_str(&format!("    WSTR {}, '{}'\n", name, val));
+        return;
+    }
+    let parts: Vec<&str> = val.split('\n').collect();
+    let mut s = format!("    WSTR {}, '{}'", name, parts[0]);
+    for p in &parts[1..] {
+        s.push_str(", 13, 10");
+        if !p.is_empty() {
+            s.push_str(&format!(", '{}'", p));
+        }
+    }
+    asm.push_str(&s);
+    asm.push('\n');
+}
+
 // [DATA] RU: Генератор data_block:
 fn emit_data(asm: &mut String, ast: &[ASTNode], globals: &mut HashMap<String, String>, strings: &StringLiterals) {
     for node in ast {
@@ -710,7 +816,7 @@ fn emit_data(asm: &mut String, ast: &[ASTNode], globals: &mut HashMap<String, St
                 globals.insert(name.clone(), ty.clone());
                 match (ty.as_str(), value) {
                     ("string" | "str", Expr::String(val)) => {
-                        asm.push_str(&format!("    WSTR {}, '{}'\n", name, val));
+                        emit_wstr(asm, name, val);
                         asm.push_str(&format!("    WSTR_LEN {}\n", name));
                     }
                     ("i64" | "i32", Expr::IntegerNumber(n)) => {
@@ -726,7 +832,7 @@ fn emit_data(asm: &mut String, ast: &[ASTNode], globals: &mut HashMap<String, St
     // [GEN] RU: Генерация строго литерала func_name("hello") -> 
     // WSTR arg{n}_{type}_fn_{fn_name} + WSTR_LEN {name}
     for (name, content) in &strings.literals {
-        asm.push_str(&format!("    WSTR {}, '{}', 0\n", name, content));
+        emit_wstr(asm, name, content);
         asm.push_str(&format!("    WSTR_LEN {}\n", name));
     }
 }
@@ -847,6 +953,7 @@ pub fn generate(raw_ast: &[ASTNode], target_override: Option<&str>) -> String {
             globals: &globals,
             strings: &mut strings,
             epilogue_label: String::new(),
+            current_func: String::new(),
         };
         emit_all_funcs(&mut ctx, &ast);
     }

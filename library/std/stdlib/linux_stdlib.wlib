@@ -1,48 +1,128 @@
-inline syscall(a: any, b: any, c: any) {
-    asm {
-        mov rax, {a}
-        mov rdi, {b}
-        lea rsi, [{c}]
-        mov rdx, {c}_len
-        syscall
-    }
+@data {
+    str_buf db 256 dup(0)
 }
 
-inline print_str(s: str) {
+fn print_str(s: str) {
     asm {
+        mov rdx, rsi
+        mov rsi, rdi
         mov rax, 1
         mov rdi, 1
-        lea rsi, [{s}]
-        mov rdx, {s}_len
         syscall
     }
 }
 
-inline print_int(n: i32) {
+fn endline() {
     asm {
-        sub rsp, 32
-        mov eax, {n}
-        add al, '0'
-        mov [rsp], al
-        mov byte [rsp + 1], 10
+        push 10
         mov rax, 1
         mov rdi, 1
         mov rsi, rsp
-        mov rdx, 2
+        mov rdx, 1
+        syscall
+        add rsp, 8
+    }
+}
+
+fn print_int(n: i32) {
+    asm {
+        sub rsp, 32
+        mov eax, edi
+        xor r8d, r8d
+        test eax, eax
+        jns .pos
+        neg eax
+        mov r8d, 1
+    .pos:
+        lea rsi, [rsp + 31]
+        mov ecx, 10
+    .loop:
+        xor edx, edx
+        div ecx
+        add dl, '0'
+        mov [rsi], dl
+        dec rsi
+        test eax, eax
+        jnz .loop
+        test r8d, r8d
+        jz .done
+        mov byte [rsi], '-'
+        dec rsi
+    .done:
+        inc rsi
+        lea rdx, [rsp + 32]
+        sub rdx, rsi
+        mov rax, 1
+        mov rdi, 1
         syscall
         add rsp, 32
     }
 }
 
-inline endline() {
+fn readln_str() {
     asm {
-        sub rsp, 272
-        mov rax, 0
-        mov rdi, 0
-        lea rsi, [rsp]
-        mov rdx, 256
+        xor rax, rax
+        xor rdi, rdi
+        lea rsi, [str_buf]
+        mov rdx, 255
         syscall
-        add rsp, 272
+        test rax, rax
+        jle .done
+        cmp byte [rsi + rax - 1], 10
+        jne .check_cr
+        dec rax
+        mov byte [rsi + rax], 0
+    .check_cr:
+        test rax, rax
+        jle .done
+        cmp byte [rsi + rax - 1], 13
+        jne .done
+        dec rax
+        mov byte [rsi + rax], 0
+    .done:
+        mov rdx, rax
+        lea rax, [str_buf]
+    }
+}
+
+fn readln_int() {
+    asm {
+        sub rsp, 32
+        xor rax, rax
+        xor rdi, rdi
+        mov rsi, rsp
+        mov rdx, 31
+        syscall
+        xor eax, eax
+        xor r8d, r8d
+        mov rsi, rsp
+        movzx edx, byte [rsi]
+        cmp dl, '-'
+        jne .check_plus
+        mov r8d, 1
+        inc rsi
+        jmp .parse_loop
+    .check_plus:
+        cmp dl, '+'
+        jne .parse_loop
+        inc rsi
+    .parse_loop:
+        movzx edx, byte [rsi]
+        cmp dl, '0'
+        jb .finish
+        cmp dl, '9'
+        ja .finish
+        sub dl, '0'
+        imul eax, eax, 10
+        add eax, edx
+        inc rsi
+        jmp .parse_loop
+    .finish:
+        test r8d, r8d
+        jz .ret
+        neg eax
+    .ret:
+        add rsp, 32
     }
 }
 
