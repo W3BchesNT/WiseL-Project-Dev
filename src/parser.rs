@@ -1,13 +1,17 @@
 use crate::lexer::{Token, tokenize};
-use crate::lexer_helpers::{map_token};
-use crate::parser_helpers::{
+use crate::lexer::helpers::map_token;
+
+pub mod helpers;
+pub mod pratt;
+
+use helpers::{
     expect,
     expect_ident,
     skip_if,
     handle_let,
     handle_raw_statement,
 };
-use crate::parser_pratt::parse_expr;
+use pratt::parse_expr;
 
 #[derive(Debug, Clone)]
 pub enum BinaryOp {
@@ -59,6 +63,12 @@ pub enum Stmt {
     },
     While {
         condition: Expr,
+        body: Vec<Stmt>,
+    },
+    For {
+        init: Option<Box<Stmt>>,
+        condition: Option<Expr>,
+        step: Option<Box<Stmt>>,
         body: Vec<Stmt>,
     },
     Assign { 
@@ -314,6 +324,49 @@ fn parse_stmts(iter: &mut std::iter::Peekable<std::slice::Iter<'_, Token>>) -> V
                 skip_if(iter, Token::Newline);
                 let body = parse_stmts(iter);
                 stmts.push(Stmt::While { condition, body } );
+            }
+
+            Token::For => {
+                skip_if(iter, Token::LParen);
+                let init = match iter.peek() {
+                    Some(Token::Let) => {
+                        iter.next();
+                        let (_, stmt) = handle_let(iter);
+                        Some(Box::new(stmt))
+                    }
+                    Some(Token::Semicolon) => None,
+                    _ => {
+                        let name = expect_ident(iter, "for init variable");
+                        let value = if skip_if(iter, Token::Assign) {
+                            parse_expr(iter)
+                        } else {
+                            Expr::IntegerNumber(0)
+                        };
+                        Some(Box::new(Stmt::Assign { name, value }))
+                    }
+                };
+                skip_if(iter, Token::Semicolon);
+                let condition = match iter.peek() {
+                    Some(Token::Semicolon) => None,
+                    _ => Some(parse_expr(iter)),
+                };
+                skip_if(iter, Token::Semicolon);
+                let step = match iter.peek() {
+                    Some(Token::RParen) => None,
+                    _ => {
+                        let name = expect_ident(iter, "for step variable");
+                        if skip_if(iter, Token::Assign) {
+                            let value = parse_expr(iter);
+                            Some(Box::new(Stmt::Assign { name, value }))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                skip_if(iter, Token::RParen);
+                skip_if(iter, Token::Newline);
+                let body = parse_stmts(iter);
+                stmts.push(Stmt::For { init, condition, step, body } );
             }
 
             Token::Break => {

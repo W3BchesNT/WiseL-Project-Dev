@@ -78,6 +78,8 @@ macro WVAR? name*, type*, val=?
         name dq val
     else match =i32, type
         name dd val
+    else match =i16, type
+        name dw val
     end match
 end macro
 

@@ -1,0 +1,10 @@
+fn println(args: va_args) {
+    for (arg in args) {
+        if (arg.type == int || arg.type == uint) {
+            print_int(arg)
+        }
+        else if (arg.type == str) {
+            print_str(arg)
+        }
+    }
+}

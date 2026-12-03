@@ -1,10 +1,7 @@
 mod codegen;
 mod manager;
 mod lexer;
-mod lexer_helpers;
 mod parser;
-mod parser_helpers;
-mod parser_pratt;
 
 // "use kawaii::*;"
 use manager::*;

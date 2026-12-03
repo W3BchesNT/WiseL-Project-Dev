@@ -116,6 +116,7 @@ pub fn map_token(token: &Token) -> String {
         Token::If                          => "if",
         Token::Else                        => "else",
         Token::While                       => "while",
+        Token::For                         => "for",
         Token::Break                       => "break",
         Token::Return                      => "return",
         Token::Switch                      => "switch",
@@ -162,7 +163,6 @@ pub fn map_token(token: &Token) -> String {
         Token::Directive(kind)             => kind,
         Token::RawDirective(kind, content) => { return format!("{kind} {{ {content} }}") },
         Token::End                         => "",
-        // _                               => unreachable!("Unexpected token: {token:?}"),
     };
 
     value_string.to_string()

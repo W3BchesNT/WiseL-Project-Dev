@@ -1,7 +1,8 @@
 use std::iter::Peekable;
 use std::str::CharIndices;
 
-use crate::lexer_helpers::{
+pub mod helpers;
+use helpers::{
     skip_single_line_comment,
     skip_multi_line_comments,
     handle_string_literals,
@@ -19,7 +20,7 @@ pub enum Token {
     Let, Mut, Static, Func, Inline,
 
     // === 3. Keywords: Control Flow === 
-    If, Else, While, Break, Return, Switch, Case, Match,
+    If, Else, While, For, Break, Return, Switch, Case, Match,
 
     // === 4. Operators ===
     Assign, Div, Mod, Dot, Arrow, Plus, Minus, Star, Exponent, PlusPlus, MinusMinus,
@@ -56,6 +57,7 @@ fn identify_char_sequence(word: &str) -> Token {
         "if"     => Token::If,
         "else"   => Token::Else,
         "while"  => Token::While,
+        "for"    => Token::For,
         "break"  => Token::Break,
         "return" => Token::Return,
         "switch" => Token::Switch,
