@@ -13,7 +13,6 @@ use ctx::*;
 use func::*;
 use data::*;
 
-// [COLLECT] RU: Развёртва AST: Раскрытие TargetBlock
 fn flatten_ast(ast: &[ASTNode], current_platform: TargetPlatform) -> Vec<ASTNode> {
     let mut result = Vec::new();
     for node in ast {
@@ -36,34 +35,11 @@ fn flatten_ast(ast: &[ASTNode], current_platform: TargetPlatform) -> Vec<ASTNode
     result
 }
 
-// [GEN] RU: Точка входа кодогенерации: платформа, развёртка AST, собирает функции/глобалы/литерары, склеивает, вывод, out.asm
 pub fn generate(raw_ast: &[ASTNode], target_override: Option<&str>) -> String {
-    let target = if let Some(t) = target_override {
-        if t.to_lowercase().contains("linux") {
-            TargetPlatform::Linux
-        } else {
-            TargetPlatform::Windows
-        }
-    } else {
-        raw_ast
-            .iter()
-            .find_map(|node| {
-                if let ASTNode::Target(t) = node {
-                    Some(if t.to_lowercase().contains("linux") {
-                        TargetPlatform::Linux
-                    } else {
-                        TargetPlatform::Windows
-                    })
-                } else {
-                    None
-                }
-            })
-            .unwrap_or({
-                #[cfg(target_os = "linux")]
-                { TargetPlatform::Linux }
-                #[cfg(not(target_os = "linux"))]
-                { TargetPlatform::Windows }
-            })
+    let target = match target_override {
+        Some(t) if t.to_lowercase().contains("linux") => TargetPlatform::Linux,
+        Some(_) => TargetPlatform::Windows,
+        None => if cfg!(target_os = "linux") { TargetPlatform::Linux } else { TargetPlatform::Windows },
     };
 
     let ast = flatten_ast(raw_ast, target);
@@ -105,6 +81,8 @@ pub fn generate(raw_ast: &[ASTNode], target_override: Option<&str>) -> String {
             strings: &mut strings,
             epilogue_label: String::new(),
             current_func: String::new(),
+            variadic_args: HashMap::new(),
+            break_labels: Vec::new(),
         };
         emit_all_funcs(&mut ctx, &ast);
     }

@@ -16,6 +16,25 @@ pub fn find_func<'a>(name: &str, functions: &'a [FuncInfo]) -> Option<&'a FuncIn
 
 // [STMT] RU: Генератор вызовов: inline-функция
 pub fn emit_call(ctx: &mut Ctx, name: &str, call_args: &[Expr]) {
+    if let Some(func) = find_func(name, ctx.functions).cloned() {
+        if let Some((var_param_name, _)) = func.params.iter().find(|(_, ty)| ty == "...") {
+            let fixed_count = func.params.len() - 1;
+            let var_values = call_args[fixed_count..].to_vec();
+            let prev_variadic = ctx.variadic_args.insert(var_param_name.clone(), var_values);
+
+            for stmt in &func.body {
+                super::stmt::emit_stmt(ctx, stmt);
+            }
+
+            if let Some(old) = prev_variadic {
+                ctx.variadic_args.insert(var_param_name.clone(), old);
+            } else {
+                ctx.variadic_args.remove(var_param_name);
+            }
+            return;
+        }
+    }
+
     if let Some(func) = find_func(name, ctx.functions).filter(|f| f.is_inline) {
         for stmt in &func.body {
             if let crate::parser::Stmt::Let { name: _let_name, ty, value, .. } = stmt {
@@ -32,28 +51,36 @@ pub fn emit_call(ctx: &mut Ctx, name: &str, call_args: &[Expr]) {
         }
         for ((pname, pty), arg) in func.params.iter().zip(call_args.iter()) {
             let val = resolve_arg(ctx, arg, pty, func.name.as_str());
-            let is_local = pty == "str" && matches!(arg, Expr::Ident(_));
-            if is_local {
+
+            if pty == "str" {
                 if let Expr::Ident(name) = arg {
                     if let Some(lv) = ctx.local_vars.get(name) {
-                        let addr_offset = lv.offset + 8;
                         let len_offset = lv.offset + 16;
-                        out = out.replace(
-                            &format!("lea rsi, [{}]", val),
-                            &format!("mov rsi, [rbp - {}]", addr_offset),
-                        );
-                        out = out.replace(
-                            &format!("lea rdx, [{}]", val),
-                            &format!("mov rdx, [rbp - {}]", addr_offset),
-                        );
-                        out = out.replace(
-                            &format!("{{{}}}_len", pname),
-                            &format!("[rbp - {}]", len_offset),
-                        );
+                        out = out.replace(&format!("{{{pname}}}_len"), &format!("[rbp - {len_offset}]"));
+                        out = out.replace(&format!("{{{pname}}}"), &val);
+
+                        // Превращаем любую инструкцию вида `lea <reg>, [[rbp - X]]` в `mov <reg>, [rbp - X]`
+                        let broken_mem = format!("[{val}]");
+                        out = out
+                            .lines()
+                            .map(|line| {
+                                let trimmed = line.trim();
+                                if trimmed.starts_with("lea ") && trimmed.ends_with(&broken_mem) {
+                                    trimmed
+                                        .replacen("lea ", "mov ", 1)
+                                        .replace(&broken_mem, &val)
+                                } else {
+                                    line.to_string()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        continue;
                     }
                 }
             }
-            out = out.replace(&format!("{{{}}}", pname), &val);
+
+            out = out.replace(&format!("{{{pname}}}"), &val);
         }
         for line in out.lines() {
             let trimmed = line.trim();
@@ -76,17 +103,15 @@ pub fn emit_call(ctx: &mut Ctx, name: &str, call_args: &[Expr]) {
             if let Some(lv) = ctx.local_vars.get(var_name) {
                 let lv_offset = lv.offset;
                 let lv_ty = lv.ty.clone();
-                if lv_ty == "i32" {
-                    ctx.line(&format!("mov {}, dword [rbp - {}]", reg32(ptr_reg), lv_offset + 8));
-                    slot += 1;
-                    continue;
-                }
                 if lv_ty == "str" {
                     ctx.line(&format!("mov {}, [rbp - {}]", ptr_reg, lv_offset + 8));
                     ctx.line(&format!("mov {}, [rbp - {}]", len_reg, lv_offset + 16));
                     slot += 2;
                     continue;
                 }
+                emit_arg_to_reg(ctx, ptr_reg, a);
+                slot += 1;
+                continue;
             }
             if let Some(ty) = ctx.globals.get(var_name) {
                 if ty == "i32" || ty == "i64" {
@@ -100,6 +125,28 @@ pub fn emit_call(ctx: &mut Ctx, name: &str, call_args: &[Expr]) {
                     slot += 2;
                     continue;
                 }
+            }
+        }
+        if let Expr::Slice { target, start, end } = a {
+            if let Expr::Ident(var_name) = target.as_ref() {
+                let (base_offset, slots) = ctx
+                    .local_vars
+                    .get(var_name)
+                    .map(|lv| (lv.offset, (super::abi::type_layout(&lv.ty).bytes + 7) / 8))
+                    .unwrap_or_else(|| panic!("[ERROR.CODEGEN]: unknown buffer `{}`", var_name));
+                let bottom_offset = base_offset + slots * 8;
+
+                emit_arg_to_reg(ctx, "rax", start);
+                ctx.line("movsxd rax, eax");
+                ctx.line(&format!("lea {}, [rbp - {}]", ptr_reg, bottom_offset));
+                ctx.line(&format!("add {}, rax", ptr_reg));
+
+                emit_arg_to_reg(ctx, len_reg, end);
+                if len_reg != "rax" {
+                    ctx.line(&format!("sub {}, rax", len_reg));
+                }
+                slot += 2;
+                continue;
             }
         }
         if let Expr::String(s) = a {

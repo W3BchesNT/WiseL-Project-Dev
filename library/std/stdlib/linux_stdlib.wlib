@@ -24,41 +24,6 @@ fn endline() {
     }
 }
 
-fn print_int(n: i32) {
-    asm {
-        sub rsp, 32
-        mov eax, edi
-        xor r8d, r8d
-        test eax, eax
-        jns .pos
-        neg eax
-        mov r8d, 1
-    .pos:
-        lea rsi, [rsp + 31]
-        mov ecx, 10
-    .loop:
-        xor edx, edx
-        div ecx
-        add dl, '0'
-        mov [rsi], dl
-        dec rsi
-        test eax, eax
-        jnz .loop
-        test r8d, r8d
-        jz .done
-        mov byte [rsi], '-'
-        dec rsi
-    .done:
-        inc rsi
-        lea rdx, [rsp + 32]
-        sub rdx, rsi
-        mov rax, 1
-        mov rdi, 1
-        syscall
-        add rsp, 32
-    }
-}
-
 fn readln_str() {
     asm {
         xor rax, rax

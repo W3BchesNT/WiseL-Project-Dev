@@ -3,5 +3,12 @@
 version = 4
 
 [[package]]
+name = "mylogos"
+version = "0.1.0"
+
+[[package]]
 name = "wisel"
 version = "0.1.0"
+dependencies = [
+ "mylogos",
+]

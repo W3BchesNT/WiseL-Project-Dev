@@ -43,56 +43,6 @@ fn print_str(s: str) {
     }
 }
 
-fn print_int(n: i32) {
-    asm {
-        push rbx
-        push rdi
-        sub rsp, 88
-
-        mov r10d, ecx
-        mov rcx, -11
-        call qword [GetStdHandle]
-        mov rbx, rax
-
-        mov eax, r10d
-        xor r11d, r11d
-        test eax, eax
-        jns @f
-        neg eax
-        mov r11d, 1
-    @@:
-        lea rdi, [rsp + 63]
-        mov ecx, 10
-    @@:
-        xor edx, edx
-        div ecx
-        add dl, '0'
-        mov [rdi], dl
-        dec rdi
-        test eax, eax
-        jnz @b
-
-        test r11d, r11d
-        jz @f
-        mov byte [rdi], '-'
-        dec rdi
-    @@:
-        inc rdi
-
-        mov rcx, rbx
-        mov rdx, rdi
-        lea r8, [rsp + 64]
-        sub r8, rdi
-        lea r9, [rsp + 48]
-        mov qword [rsp + 32], 0
-        call qword [WriteConsoleA]
-
-        add rsp, 88
-        pop rdi
-        pop rbx
-    }
-}
-
 fn endline() {
     asm {
         sub rsp, 72

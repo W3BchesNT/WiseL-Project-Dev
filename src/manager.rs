@@ -6,6 +6,10 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
 
+const EXE_NAME: &str = if cfg!(target_os = "windows") { 
+    "main.exe" 
+} else { "main" };
+
 pub enum Step {
     READ      = 1,
     TOKENIZED = 2,
@@ -84,173 +88,148 @@ pub fn print_help() {
     println!("  --target=<os>              Target OS (windows, linux, or \"windows && linux\")");
 }
 
+fn wisel_run(benchmark: bool) {
+    let exe_path = std::env::current_dir().unwrap().join(EXE_NAME);
+
+    if !exe_path.exists() {
+        eprintln!("[ERROR] {EXE_NAME} not found. Run 'wisel build' first.");
+        std::process::exit(1);
+    }
+
+    println!("[*.*] Running {EXE_NAME}...");
+
+    let start_run = Instant::now();
+    let status = Command::new(&exe_path)
+        .status()
+        .expect("Failed to run executable");
+
+    if benchmark {
+        let elapsed = start_run.elapsed();
+        println!("\n[BENCHMARK] Run time: {:.2?}", elapsed);
+    }
+
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+}
+
+fn wisel_build(args: &[String]) -> bool {
+    let benchmark = args.iter().any(|a| a == "--benchmark");
+    
+    let targets: Vec<&str> = args
+        .iter()
+        .find_map(|a| a.strip_prefix("--target="))
+        .map(|v| v.trim_matches('"'))
+        .map(|t| t.split('&').map(str::trim).filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    let file_name = args.get(2).filter(|a| !a.starts_with("--")).map(String::as_str).unwrap_or("main.wise");
+    let original_dir = std::env::current_dir().unwrap();
+    let absolute_path = original_dir.join(file_name);
+    let wiselc_root = get_wiselc_root();
+    let start_compile = Instant::now();
+
+    let build_plan: Vec<(Option<&str>, PathBuf, PathBuf)> = if targets.is_empty() {
+        vec![(None, original_dir.join("out.asm"), original_dir.join(EXE_NAME))]
+    } else {
+        targets.iter().map(|&t| {
+            let exe_name = if t.to_lowercase().contains("linux") { "main" } else { "main.exe" };
+            (Some(t), original_dir.join(format!("out_{}.asm", t)), original_dir.join(exe_name))
+        }).collect()
+    };
+
+    let mut total_bench = std::time::Duration::ZERO;
+
+    for (target, out_asm, out_exe) in &build_plan {
+        let t0 = Instant::now();
+        
+        compile_file(
+            absolute_path.to_str().unwrap(),
+            out_asm.to_str().unwrap(),
+            *target,
+        );
+
+        match target {
+            Some(t) => println!("[*.*] Running assembler for {}...", t),
+            None => println!("[*.*] Running assembler..."),
+        }
+
+        let output = run_fasmg(&wiselc_root, out_asm, out_exe);
+        if !output.status.success() {
+            println!("{}", String::from_utf8_lossy(&output.stdout));
+            println!("{}", String::from_utf8_lossy(&output.stderr));
+            eprintln!("[ERROR] Assembler failed{}.", target.map(|t| format!(" for {t}")).unwrap_or_default());
+            std::process::exit(1);
+        }
+
+        let elapsed = t0.elapsed();
+        total_bench += elapsed;
+        if benchmark && target.is_some() {
+            println!("[BENCHMARK] {} build time: {:.2?}", target.unwrap(), elapsed);
+        }
+    }
+
+    if benchmark {
+        if targets.len() > 1 {
+            println!("\n[BENCHMARK] Total build time: {:.2?}", total_bench);
+        } else {
+            println!("\n[BENCHMARK] Build time: {:.2?}", start_compile.elapsed());
+        }
+    }
+
+    benchmark
+}
+
+
 pub fn handle_cli(args: &[String]) -> bool {
     if args.len() == 1 {
         print_help();
         return true;
     }
 
-    if args[1] == "help" || args[1] == "-h" || args[1] == "--help" {
-        print_help();
-        return true;
-    }
-
-    if args[1] == "new" {
-        if args.len() < 3 {
-            eprintln!("[ERROR] Usage: wisel new <project_name>");
-            std::process::exit(1);
+    match args[1].as_str() {
+        "help" | "-h" | "--help" => {
+            print_help();
+            true
         }
-        let project_name = &args[2];
-        std::fs::create_dir_all(project_name).unwrap();
-
-        let main_wise = format!("{}/main.wise", project_name);
-        
-        let starter_code = r#"fn main() {
-
-}"#;
-        
-        std::fs::write(&main_wise, starter_code).unwrap();
-
-        println!("Created project '{}'", project_name);
-        println!("Run: cd {} && wisel run", project_name);
-        return true;
-    }
-
-    if args[1] == "run" {
-        let exe_name = if cfg!(target_os = "windows") { "main.exe" } else { "main" };
-        let exe_path = std::env::current_dir().unwrap().join(exe_name);
-        
-        if !exe_path.exists() {
-            eprintln!("[ERROR] {exe_name} not found. Run 'wisel build' first.");
-            std::process::exit(1);
-        }
-
-        println!("[*.*] Running {exe_name}...");
-        let status = Command::new(&exe_path)
-            .status()
-            .expect("Failed to run executable");
-        
-        if !status.success() {
-            std::process::exit(status.code().unwrap_or(1));
-        }
-        return true;
-    }
-
-    if args[1] == "build" || args[1] == "build-run" || args[1] == "br" {
-        
-        let benchmark = args.iter().any(|a| a == "--benchmark");
-        let mut total_bench = std::time::Duration::ZERO;
-        let target_override = args.iter()
-            .find_map(|a| a.strip_prefix("--target="))
-            .map(|v| v.trim_matches('"').to_string());
-        let targets: Vec<&str> = match target_override.as_deref() {
-            Some(t) if t.contains('&') => t
-                .split('&')
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            Some(t) => vec![t],
-            None => vec![],
-        };
-        let file_name = if args.len() >= 3 && !args[2].starts_with("--") { &args[2] } else { "main.wise" };
-        
-
-        
-        let user_path = PathBuf::from(file_name);
-        
-        let absolute_path = if user_path.is_absolute() {
-            user_path
-        } else {
-            std::env::current_dir().unwrap().join(&user_path)
-        };
-
-        let original_dir = std::env::current_dir().unwrap();
-        let wiselc_root = get_wiselc_root();
-        
-        let exe_name = if cfg!(target_os = "windows") { "main.exe" } else { "main" };
-        let out_asm_path = original_dir.join("out.asm");
-        let main_exe_path = original_dir.join(exe_name);
-        let exe_path = main_exe_path.clone();
-        let is_build_run = args[1] == "build-run" || args[1] == "br";
-        let start_compile = Instant::now();
-
-        if targets.is_empty() {
-            compile_file(
-                absolute_path.to_str().unwrap(),
-                out_asm_path.to_str().unwrap(),
-                None,
-            );
-            println!("[*.*] Running assembler...");
-            let output = run_fasmg(&wiselc_root, &out_asm_path, &main_exe_path);
-            if !output.status.success() {
-                println!("{}", String::from_utf8_lossy(&output.stdout));
-                println!("{}", String::from_utf8_lossy(&output.stderr));
-                eprintln!("[ERROR] Assembler failed.");
+        "new" => {
+            if args.len() < 3 {
+                eprintln!("[ERROR] Usage: wisel new <project_name>");
                 std::process::exit(1);
             }
-        } else {
-            for t in &targets {
-                let is_linux = t.to_lowercase().contains("linux");
-                let out_exe = if is_linux {
-                    original_dir.join("main")
-                } else {
-                    original_dir.join("main.exe")
-                };
-                let out_asm = original_dir.join(format!("out_{}.asm", t));
-                let t0 = Instant::now();
-                compile_file(
-                    absolute_path.to_str().unwrap(),
-                    out_asm.to_str().unwrap(),
-                    Some(t),
-                );
+            let project_name = &args[2];
+            std::fs::create_dir_all(project_name).unwrap();
 
-                println!("[*.*] Running assembler for {}...", t);
-                let output = run_fasmg(&wiselc_root, &out_asm, &out_exe);
-                if !output.status.success() {
-                    println!("{}", String::from_utf8_lossy(&output.stdout));
-                    println!("{}", String::from_utf8_lossy(&output.stderr));
-                    eprintln!("[ERROR] Assembler failed for {}", t);
-                    std::process::exit(1);
-                }
-                let elapsed = t0.elapsed();
-                total_bench += elapsed;
-                if benchmark {
-                    println!("[BENCHMARK] {} build time: {:.2?}", t, elapsed);
-                }
-            }
-        }
-
-        if benchmark {
-            if targets.len() > 1 {
-                println!("\n[BENCHMARK] Total build time: {:.2?}", total_bench);
-            } else {
-                let elapsed = start_compile.elapsed();
-                println!("\n[BENCHMARK] Build time: {:.2?}", elapsed);
-            }
-        }
-
-        if is_build_run {
-            println!("[*.*] Running {}...", exe_name);
+            let main_wise = format!("{}/main.wise", project_name);
+            let starter_code = r#"UseLib "library/stdlib.wlib"
             
-            let start_run = Instant::now();
-            let status = Command::new(&exe_path)
-                .status()
-                .expect("Failed to run executable");
-            
-            if benchmark {
-                let elapsed = start_run.elapsed();
-                println!("\n[BENCHMARK] Run time: {:.2?}", elapsed);
-            }
+fn main() {
+    println("Hello, World!")
+    Exit()
+}"#;
 
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
+            std::fs::write(&main_wise, starter_code).unwrap();
+
+            println!("Created project '{}'", project_name);
+            println!("Run: cd {} && wisel run", project_name);
+            true
         }
-
-        return true;
+        "run" => {
+            let benchmark = args.iter().any(|a| a == "--benchmark");
+            wisel_run(benchmark);
+            true
+        }
+        "build" => {
+            wisel_build(args);
+            true
+        }
+        "build-run" | "br" => {
+            let benchmark = wisel_build(args);
+            wisel_run(benchmark);
+            true
+        }
+        _ => false,
     }
-
-    false
 }
 
 pub fn compile_file(path: &str, out_asm_path: &str, target_override: Option<&str>) {

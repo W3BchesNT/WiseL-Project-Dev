@@ -1,14 +1,15 @@
 UseLib "library/stdlib.wlib"
 
 fn main() {
-    print_str("a: ")
+    print("input: ")
     let s: str = readln_str()
-    print_str("b: ")
-    let mut b2: i32 = readln_int()
-    print_str("c: ")
-    print_str(s)
-    print_str(" ")
-    print_int(b2)
-    endline()
+
+    if (isdigit(s)) {
+        print("digits\n")
+    } else {
+        print("not digits\n")
+    }
+
+    println("Hello, World!", " What are you doing?", 10)
     Exit()
 }

@@ -37,6 +37,21 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    FieldAccess {
+        target: Box<Expr>,
+        field: String,
+    },
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Slice {
+        target: Box<Expr>,
+        start: Box<Expr>,
+        end: Box<Expr>,
+    },
+    AddrOf(String),
+    TypeOf(Box<Expr>),
 }
 
 #[allow(dead_code)]
@@ -71,9 +86,23 @@ pub enum Stmt {
         step: Option<Box<Stmt>>,
         body: Vec<Stmt>,
     },
+    InlineFor {
+        item: String,
+        collection: String,
+        body: Vec<Stmt>,
+    },
     Assign { 
         name: String,
         value: Expr
+    },
+    IndexAssign {
+        name: String,
+        index: Expr,
+        value: Expr,
+    },
+    DerefAssign {
+        name: String,
+        value: Expr,
     },
     Break,
     TargetBlock {
@@ -85,7 +114,6 @@ pub enum Stmt {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum ASTNode {
-    Target(String),
     UseLib(String),
     Asm(String),
     Let {
@@ -178,6 +206,15 @@ fn parse_stmts_body(iter: &mut std::iter::Peekable<std::slice::Iter<'_, Token>>)
                         }
                         skip_if(iter, Token::Newline);
                         stmts.push(Stmt::Call { name: ident, args });
+                    }
+                    Some(Token::LBracket) => {
+                        iter.next();
+                        let index = parse_expr(iter);
+                        expect(iter, Token::RBracket, "']'");
+                        expect(iter, Token::Assign, "'='");
+                        let value = parse_expr(iter);
+                        skip_if(iter, Token::Newline);
+                        stmts.push(Stmt::IndexAssign { name: ident, index, value });
                     }
                     Some(Token::Assign) => {
                         iter.next();
@@ -287,6 +324,15 @@ fn parse_stmts(iter: &mut std::iter::Peekable<std::slice::Iter<'_, Token>>) -> V
                         skip_if(iter, Token::Newline);
                         stmts.push(Stmt::Call { name: ident, args });
                     }
+                    Some(Token::LBracket) => {
+                        iter.next();
+                        let index = parse_expr(iter);
+                        expect(iter, Token::RBracket, "']'");
+                        expect(iter, Token::Assign, "'='");
+                        let value = parse_expr(iter);
+                        skip_if(iter, Token::Newline);
+                        stmts.push(Stmt::IndexAssign { name: ident, index, value });
+                    }
                     Some(Token::Assign) => {
                         iter.next();
                         let value = parse_expr(iter);
@@ -325,6 +371,33 @@ fn parse_stmts(iter: &mut std::iter::Peekable<std::slice::Iter<'_, Token>>) -> V
                 let body = parse_stmts(iter);
                 stmts.push(Stmt::While { condition, body } );
             }
+
+            Token::Star => {
+                let ptr_name = expect_ident(iter, "pointer name after '*'");
+                expect(iter, Token::Assign, "'='");
+                let value = parse_expr(iter);
+                skip_if(iter, Token::Newline);
+                stmts.push(Stmt::DerefAssign { name: ptr_name, value });
+            },
+
+            Token::Inline => {
+                expect(iter, Token::For, "'for' after 'inline'");
+                let has_paren = matches!(iter.peek(), Some(Token::LParen));
+                if has_paren {
+                    iter.next();
+                }
+                let item = expect_ident(iter, "loop variable name");
+                let in_kw = expect_ident(iter, "'in'");
+                if in_kw != "in" {
+                    panic!("[ERROR.PARSER]: expected 'in', got '{}'", in_kw);
+                }
+                let collection = expect_ident(iter, "variadic parameter name");
+                if has_paren {
+                    expect(iter, Token::RParen, "')'");
+                }
+                let body = parse_stmts(iter);
+                stmts.push(Stmt::InlineFor { item, collection, body });
+            },
 
             Token::For => {
                 skip_if(iter, Token::LParen);
@@ -402,21 +475,51 @@ fn parse_stmts(iter: &mut std::iter::Peekable<std::slice::Iter<'_, Token>>) -> V
     stmts
 }
 
+fn parse_params(iter: &mut std::iter::Peekable<std::slice::Iter<'_, Token>>) -> Vec<(String, String)> {
+    let mut params = Vec::new();
+
+    if let Some(Token::LParen) = iter.peek() {
+        iter.next();
+        let mut cur_name: Option<String> = None;
+        let mut cur_type: Option<String> = None;
+
+        while let Some(inner) = iter.next() {
+            match inner {
+                Token::RParen => {
+                    if let Some(n) = cur_name.take() {
+                        params.push((n, cur_type.take().unwrap_or_else(|| "any".to_string())));
+                    }
+                    break;
+                }
+                Token::Comma => {
+                    if let Some(n) = cur_name.take() {
+                        params.push((n, cur_type.take().unwrap_or_else(|| "any".to_string())));
+                    }
+                }
+                Token::DotDotDot => {
+                    cur_type = Some("...".to_string());
+                }
+                Token::Identifier(val) => {
+                    if cur_name.is_none() {
+                        cur_name = Some(val.clone());
+                    } else if cur_type.is_none() {
+                        cur_type = Some(val.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    params
+}
+
 pub fn parse(tokens: &[Token]) -> Vec<ASTNode> {
     let mut statements = Vec::new();
     let mut iter = tokens.iter().peekable();
 
     while let Some(token) = iter.next() {
         match token {
-            Token::Target => {
-                let target = match iter.next() {
-                    Some(Token::StringLiteral(value, _)) => value.clone(),
-                    other => panic!("[ERROR.PARSER]: expected target string after 'Target', got {:?}",other),
-                };
-
-                statements.push(ASTNode::Target(target));
-            },
-
             Token::UseLib => {
                 let lib_path = match iter.next() {
                     Some(Token::StringLiteral(value, _)) => value.clone(),
@@ -475,91 +578,17 @@ pub fn parse(tokens: &[Token]) -> Vec<ASTNode> {
                 }
             },
 
-            Token::Func => {
-                let func_name = expect_ident(&mut iter, "function name after 'func'");
-                let mut params: Vec<(String, String)> = Vec::new();
-
-                if let Some(Token::LParen) = iter.peek() {
-                    iter.next();
-                    let mut depth = 1;
-                    let mut cur_name: Option<String> = None;
-                    let mut cur_type: Option<String> = None;
-                    while let Some(inner) = iter.next() {
-                        match inner {
-                            Token::LParen => { depth += 1 },
-                            Token::RParen => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    if let Some(n) = cur_name.take() {
-                                        let t = cur_type.take().unwrap_or_else(|| "any".to_string());
-                                        params.push((n, t));
-                                    }
-                                    break;
-                                }
-                            },
-                            Token::Comma => if let Some(n) = cur_name.take() {
-                                let t = cur_type.take().unwrap_or_else(|| "any".to_string());
-                                params.push((n, t));
-                            },
-                            Token::Identifier(identifier_value) => {
-                                if cur_name.is_none() { cur_name = Some(identifier_value.clone()) }
-                                else if cur_type.is_none() { cur_type = Some(identifier_value.clone()) }
-                            },
-                            _ => {},
-                        }
-                    }
-                }
-
+            Token::Func | Token::Inline => {
+                let is_inline = matches!(token, Token::Inline);
+                let func_name = expect_ident(&mut iter, "function name");
+                let params = parse_params(&mut iter);
                 let body = parse_stmts(&mut iter);
+
                 statements.push(ASTNode::Func {
                     name: func_name,
                     params,
                     body,
-                    is_inline: false,
-                });
-            },
-
-            Token::Inline => {
-                let func_name = expect_ident(&mut iter, "function name after 'inline'");
-                let mut params: Vec<(String, String)> = Vec::new();
-
-                if let Some(Token::LParen) = iter.peek() {
-                    iter.next();
-                    let mut depth = 1;
-                    let mut cur_name: Option<String> = None;
-                    let mut cur_type: Option<String> = None;
-                    while let Some(inner) = iter.next() {
-                        match inner {
-                            Token::LParen => { depth += 1 },
-                            Token::RParen => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    if let Some(n) = cur_name.take() {
-                                        let t = cur_type.take().unwrap_or_else(|| "any".to_string());
-                                        params.push((n, t));
-                                    }
-                                    break;
-                                }
-                            },
-                            Token::Comma => if let Some(n) = cur_name.take() {
-                                let t = cur_type.take().unwrap_or_else(|| "any".to_string());
-                                params.push((n, t));
-                            },
-                            Token::Identifier(identifier_value) => {
-                                if cur_name.is_none() { cur_name = Some(identifier_value.clone()) }
-                                else if cur_type.is_none() { cur_type = Some(identifier_value.clone()) }
-                            },
-                            _ => {},
-                        }
-                    }
-                }
-
-                let body = parse_stmts(&mut iter);
-                statements.push(ASTNode::Func {
-                    name: func_name,
-                    params,
-                    body,
-                    is_inline: true,
+                    is_inline,
                 });
             },
 

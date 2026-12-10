@@ -1,265 +1,243 @@
-use std::iter::Peekable;
-use std::str::CharIndices;
+use mylogos::MyLogos;
 
 pub mod helpers;
-use helpers::{
-    skip_single_line_comment,
-    skip_multi_line_comments,
-    handle_string_literals,
-    handle_brace_blocks,
-};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(MyLogos, Clone, Debug, PartialEq)]
+#[mylogos(skip "[ \t\r]+")]
+#[mylogos(skip "//[^\n]*")]
 pub enum Token {
-    // === 1. Literals & Identifiers (Data) ===
-    Identifier(String), Bool(bool), StringLiteral(String, char),
+    // === 1. Literals & Identifiers ===
+    #[regex("[a-zA-Z_$][a-zA-Z0-9_$]*", |lex| Some(lex.slice().to_string()))]
+    Identifier(String),
 
-    WholeNumber(String), FloatNumber(String),
+    #[token("true", |_| Some(true))]
+    #[token("false", |_| Some(false))]
+    Bool(bool),
+
+    #[token("\"", parse_string)]
+    #[token("'", parse_string)]
+    #[token("`", parse_string)]
+    StringLiteral(String, char),
+
+    #[regex("[0-9]+\\.[0-9]+", |lex| Some(lex.slice().to_string()))]
+    FloatNumber(String),
+
+    #[regex("[0-9][0-9a-fA-F]*[hH]?", |lex| Some(lex.slice().to_string()))]
+    WholeNumber(String),
 
     // === 2. Keywords: Declarations & Modifiers ===
-    Let, Mut, Static, Func, Inline,
+    #[token("let")] Let,
+    #[token("mut")] Mut,
+    #[token("static")] Static,
+    #[token("fn")] Func,
+    #[token("inline")] Inline,
 
-    // === 3. Keywords: Control Flow === 
-    If, Else, While, For, Break, Return, Switch, Case, Match,
+    // === 3. Keywords: Control Flow ===
+    #[token("if")] If,
+    #[token("else")] Else,
+    #[token("while")] While,
+    #[token("for")] For,
+    #[token("break")] Break,
+    #[token("return")] Return,
+    #[token("switch")] Switch,
+    #[token("case")] Case,
+    #[token("match")] Match,
 
     // === 4. Operators ===
-    Assign, Div, Mod, Dot, Arrow, Plus, Minus, Star, Exponent, PlusPlus, MinusMinus,
-    Eq, InEq, GreaterThan, LessThan, GreaterThanOrEq, LessThanOrEq, Not,
-    PlusAssign, MinusAssign, StarAssign, DivAssign, ExponentAssign, ModAssign,
+    #[token("**=")] ExponentAssign,
+    #[token("++")] PlusPlus,
+    #[token("--")] MinusMinus,
+    #[token("**")] Exponent,
+    #[token("->")]
+    #[token("=>")]
+    Arrow,
+    #[token("==")] Eq,
+    #[token("!=")] InEq,
+    #[token(">=")] GreaterThanOrEq,
+    #[token("<=")] LessThanOrEq,
+    #[token("+=")] PlusAssign,
+    #[token("-=")] MinusAssign,
+    #[token("*=")] StarAssign,
+    #[token("/=")] DivAssign,
+    #[token("%=")] ModAssign,
+    #[token("=")] Assign,
+    #[token("/")] Div,
+    #[token("%")] Mod,
+    #[token("...")] DotDotDot,
+    #[token("..")] DotDot,
+    #[token(".")] Dot,
+    #[token("+")] Plus,
+    #[token("-")] Minus,
+    #[token("*")] Star,
+    #[token(">")] GreaterThan,
+    #[token("<")] LessThan,
+    #[token("&")] Ampersand,
+    #[token("!")] Not,
+
 
     // === 5. Brackets & Delimiters ===
-    LParen, RParen, LBrace, RBrace, LBracket, RBracket,
+    #[token("(")] LParen,
+    #[token(")")] RParen,
+    #[token("{")] LBrace,
+    #[token("}")] RBrace,
+    #[token("[")] LBracket,
+    #[token("]")] RBracket,
 
     // === 6. Punctuation ===
-    Colon, Comma, Newline, Semicolon,
+    #[token(":")] Colon,
+    #[token(",")] Comma,
+    #[token("\n")] Newline,
+    #[token(";")] Semicolon,
 
     // === 7. System & Directives ===
-    // Directive has two 'String' fields:
-    // (1) Kind (@data, @library, etc.) (2) Data
-    Target, UseLib, ASM(String), Format, Directive(String), RawDirective(String, String),
+    #[token("UseLib")] UseLib,
+    #[token("Format")] Format,
+    #[token("asm", parse_asm)] ASM(String),
+    #[token("@data", parse_raw_directive)] RawDirective(String, String),
+    #[regex("@[a-zA-Z0-9_.]+", |lex| Some(lex.slice().to_string()))]
+    Directive(String),
+
+    #[token("/*", parse_block_comment)]
+    BlockComment,
 
     End,
 }
 
-// Identifies a reserved word
-fn identify_char_sequence(word: &str) -> Token {
-    match word {
-        "true"   => Token::Bool(true),
-        "false"  => Token::Bool(false),
-
-        "let"    => Token::Let,
-        "inline" => Token::Inline,
-        "mut"    => Token::Mut,
-        "static" => Token::Static,
-        "fn" | "fun" | "func" | "function"
-                 => Token::Func,
-
-        "if"     => Token::If,
-        "else"   => Token::Else,
-        "while"  => Token::While,
-        "for"    => Token::For,
-        "break"  => Token::Break,
-        "return" => Token::Return,
-        "switch" => Token::Switch,
-        "case"   => Token::Case,
-        "match"  => Token::Match,
-
-        "asm"    => Token::ASM("".to_string()),
-        "UseLib" => Token::UseLib,
-        "Format" => Token::Format,
-        "Target" => Token::Target,
-
-        _        => Token::Identifier(word.to_string()),
-    }
+fn parse_block_comment(lex: &mut TokenLexer<'_>) -> Option<()> {
+    let rest = lex.remainder();
+    let end_idx = rest.find("*/")?;
+    lex.bump(end_idx + 2);
+    Some(())
 }
 
-// Identifies '+', '--', '**', '/=', '**=', '->', etc.
-fn identify_double_operator(chars: &mut Peekable<CharIndices>, current_char: char) -> Token {
-    let peeked_char: char = chars
-        .peek()
-        .map(|&(_, actual_char)| actual_char)
-        // A placeholder
-        .unwrap_or('\0');
+fn parse_string(lex: &mut TokenLexer<'_>) -> Option<(String, char)> {
+    let quote = lex.slice().chars().next()?;
+    let rest = lex.remainder();
+    let mut out = String::new();
+    let mut escaped = false;
 
-    match (current_char, peeked_char) {
-        // Let both '->' and '=>' indicate an arrow
-        ('-', '>') |
-        ('=', '>') => { chars.next(); Token::Arrow },
-
-        // Comparison
-        ('=', '=') => { chars.next(); Token::Eq },
-        ('!', '=') => { chars.next(); Token::InEq },
-        ('>', '=') => { chars.next(); Token::GreaterThanOrEq },
-        ('<', '=') => { chars.next(); Token::LessThanOrEq },
-        ('>', _) => Token::GreaterThan,
-        ('<', _) => Token::LessThan,
-
-        // Mathematical operators
-        ('=', _)   => Token::Assign,
-        ('!', _)   => Token::Not,
-        ('+', '+') => { chars.next(); Token::PlusPlus },
-        ('+', '=') => { chars.next(); Token::PlusAssign },
-        ('+', _)   => Token::Plus,
-        ('-', '-') => { chars.next(); Token::MinusMinus },
-        ('-', '=') => { chars.next(); Token::MinusAssign },
-        ('-', _)   => Token::Minus,
-        // Can represent '**=', so it's a complex case
-        ('*', '*') => {
-            chars.next();
-            if let Some((_, '=')) = chars.peek() {
-                chars.next();
-                return Token::ExponentAssign;
-            }
-
-            Token::Exponent
-        },
-        ('*', '=') => { chars.next(); Token::StarAssign },
-        ('*', _)   => Token::Star,
-        ('/', '=') => { chars.next(); Token::DivAssign },
-        ('/', _)   => Token::Div,
-        ('%', '=') => { chars.next(); Token::ModAssign },
-        ('%', _)   => Token::Mod,
-
-        _ => unreachable!(
-            "Invalid mathematical operator: {}",
-            String::from_iter([current_char, peeked_char]),
-        ),
-    }
-}
-
-// Converts the source code string into a token vector using iterators
-pub fn tokenize(source: &str) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut chars = source.char_indices().peekable();
-
-    while let Some((_, ch)) = chars.next() {
-        match ch {
-            // Skip horizontal whitespaces and carriage returns
-            ' ' | '\t' | '\r' => { continue },
-
-            // Handle newlines and semicolons as statement terminators
-            '\n' => { tokens.push(Token::Newline) },
-            ';'  => { tokens.push(Token::Semicolon) },
-
-            // Handle both single-line and multi-line comments
-            '/' => match chars.peek() {
-                Some((_, '/')) => { skip_single_line_comment(&mut chars); },
-                Some((_, '*')) => { skip_multi_line_comments(&mut chars); },
-                _              => {
-                    /* Regex maybe? https://crates.io/crates/regex */
-
-                    // Operators '/', '/='
-                    tokens.push(identify_double_operator(&mut chars, ch));
-                },
-            },
-
-            '+' | '-' | '*' | '%' |
-            '=' | '!' |
-            '>' | '<' => { tokens.push(identify_double_operator(&mut chars, ch)); },
-
-            // Handle directives starting with a '@' symbol
-            '@' => {
-                let mut directive_value = String::from(ch);
-                while let Some(&(_, peeked_char)) = chars.peek() {
-                    if !peeked_char.is_alphanumeric() && peeked_char != '_' && peeked_char != '.' { break }
-
-                    chars.next();
-                    directive_value.push(peeked_char);
+    for (i, c) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            match c {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                other => {
+                    out.push('\\');
+                    out.push(other);
                 }
-                // Directives like '@data' require raw source.
-                // Other directives should just use emitted tokens
-                let directive_token: Token = match directive_value.as_str() {
-                    "@data" => { Token::RawDirective(directive_value, handle_brace_blocks(&mut chars)) },
-                    _       => { Token::Directive(directive_value) },
-                };
-                tokens.push(directive_token);
-            },
+            }
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == quote {
+            lex.bump(i + c.len_utf8());
+            return Some((out, quote));
+        }
+        out.push(c);
+    }
+    None
+}
 
-            // Handle string literals enclosed in quotes ("...", '...', `...`)
-            '"' | '\'' | '`' => { tokens.push(handle_string_literals(&mut chars, ch)) },
+fn read_brace_block(lex: &mut TokenLexer<'_>) -> String {
+    let rest = lex.remainder();
+    let trimmed = rest.trim_start_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    let ws_len = rest.len() - trimmed.len();
 
-            // Handle number literals (with an optional hex suffix 'h'/'H')
-            number_char if number_char.is_ascii_digit() => {
-                let mut has_dot: bool = false;
-                let mut number_literal = String::from(number_char);
-                while let Some(&(_, peeked_char)) = chars.peek() {
-                    match peeked_char {
-                        'H' |
-                        'h' => {
-                            chars.next();
-                            number_literal.push(peeked_char);
-                            break;
-                        },
+    if !trimmed.starts_with('{') {
+        return String::new();
+    }
 
-                        '.' => {
-                            if has_dot { break } else {
-                                chars.next();
-                                number_literal.push(peeked_char);
-                                has_dot = true;
-                            }
-                        },
+    let mut out = String::new();
+    let mut depth = 0;
+    let mut chars = trimmed.char_indices().peekable();
 
-                        // Handle both HEX and base 10 digits. If the HEX digits are present,
-                        // but the number lacks a 'h' symbol, the token will still be emitted,
-                        // so the parser should handle the rest that is going to happen
-                        digit if digit.is_ascii_hexdigit() => {
-                            chars.next();
-                            number_literal.push(digit);
-                        },
-
-                        _ => { break },
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '{' => {
+                depth += 1;
+                if depth > 1 {
+                    out.push('{');
+                }
+            }
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    lex.bump(ws_len + i + 1);
+                    return out;
+                }
+                out.push('}');
+            }
+            '/' => {
+                if let Some(&(_, '/')) = chars.peek() {
+                    chars.next();
+                    while let Some(&(_, nc)) = chars.peek() {
+                        if nc == '\n' { break; }
+                        chars.next();
                     }
-                }
-                tokens.push(
-                    if has_dot { Token::FloatNumber(number_literal) }
-                    else { Token::WholeNumber(number_literal) }
-                );
-            }
-
-            // Handle single-character delimiters and punctuation
-            '(' => { tokens.push(Token::LParen) },
-            ')' => { tokens.push(Token::RParen) },
-            '{' => { tokens.push(Token::LBrace) },
-            '}' => { tokens.push(Token::RBrace) },
-            '[' => { tokens.push(Token::LBracket) },
-            ']' => { tokens.push(Token::RBracket) },
-            ',' => { tokens.push(Token::Comma) },
-            '.' => { tokens.push(Token::Dot) },
-            ':' => { tokens.push(Token::Colon) },
-
-            // Handle identifiers and keywords
-            identifier_char if
-                identifier_char.is_ascii_alphabetic() ||
-                identifier_char == '_' ||
-                identifier_char == '$'
-            => {
-                let mut identifier_literal = String::from(ch);
-                while let Some(&(_, peeked_char)) = chars.peek() {
-                    // Identifiers must always start with an alphabetic symbol,
-                    // but they may contain numbers, '_', or '$', like in JavaScript
-                    if !peeked_char.is_ascii_alphanumeric() && peeked_char != '_' && peeked_char != '$' { break }
+                } else if let Some(&(_, '*')) = chars.peek() {
                     chars.next();
-                    identifier_literal.push(peeked_char);
+                    while let Some((_, nc)) = chars.next() {
+                        if nc == '*' {
+                            if let Some(&(_, '/')) = chars.peek() {
+                                chars.next();
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    out.push('/');
                 }
-                let identified_token: Token = identify_char_sequence(&identifier_literal);
-
-                // So, now we can handle ASM (pass a raw assembly block into the token)
-                match identified_token {
-                    // The content of the enum is empty right now
-                    Token::ASM(_) => { tokens.push(Token::ASM(handle_brace_blocks(&mut chars))) },
-                    _             => { tokens.push(identified_token) },
+            }
+            '"' | '\'' | '`' => {
+                out.push(c);
+                let mut esc = false;
+                while let Some((_, sc)) = chars.next() {
+                    if esc {
+                        esc = false;
+                        match sc {
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            '\\' => out.push('\\'),
+                            other => { out.push('\\'); out.push(other); }
+                        }
+                        continue;
+                    }
+                    if sc == '\\' { esc = true; continue; }
+                    out.push(sc);
+                    if sc == c { break; }
                 }
-            },
-
-            _ => {
-                // Characters inside strings and comments are already handled
-                unreachable!("Found an invalid character while tokenizing: {}", String::from(ch));
-            },
+            }
+            _ => out.push(c),
         }
     }
 
-    // Append the end marker token
-    tokens.push(Token::End);
+    unreachable!("Found an invalid brace depth: {depth}");
+}
 
+fn parse_asm(lex: &mut TokenLexer<'_>) -> Option<String> {
+    Some(read_brace_block(lex))
+}
+
+fn parse_raw_directive(lex: &mut TokenLexer<'_>) -> Option<(String, String)> {
+    let name = lex.slice().to_string();
+    let body = read_brace_block(lex);
+    Some((name, body))
+}
+
+pub fn tokenize(source: &str) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    for res in Token::lexer(source) {
+        match res {
+            Ok(Token::BlockComment) => continue,
+            Ok(tok) => tokens.push(tok),
+            Err(()) => panic!("[ERROR.LEXER]: Invalid character while tokenizing"),
+        }
+    }
+    tokens.push(Token::End);
     tokens
 }

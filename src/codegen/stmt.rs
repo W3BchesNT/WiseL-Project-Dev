@@ -1,35 +1,28 @@
 use crate::parser::Expr;
 use super::ctx::{Ctx, TargetPlatform};
+use super::abi::reg_for_type;
 use super::expr::{emit_arg_to_reg, emit_binary, expr_src};
 use super::call::emit_call;
 
-// [STMT] RU: Генерация локальных let
+// [STMT] Генерация локальных let
 pub fn emit_let(ctx: &mut Ctx, name: &str, ty: &str, value: &Expr) {
-    if ctx.local_vars.contains_key(name) {
-        let offset = ctx.local_vars.get(name).unwrap().offset;
-        if ty == "str" {
-            if let Expr::String(s) = value {
-                let lit = ctx.strings.intern(&ctx.current_func, s);
-                ctx.line(&format!("lea rax, [{}]", lit));
-                ctx.line(&format!("mov rdx, {}_len", lit));
-            } else {
-                emit_arg_to_reg(ctx, "rax", value);
-            }
-            ctx.line(&format!("mov [rbp - {}], rax", offset + 8));
-            ctx.line(&format!("mov [rbp - {}], rdx", offset + 16));
-        } else {
-            let target = if ty == "i32" { "eax" } else { "rax" };
-            emit_arg_to_reg(ctx, target, value);
-            ctx.line(&format!("mov [rbp - {}], {}", offset + 8, target));
-        }
+    let slots = (super::abi::type_layout(ty).bytes + 7) / 8;
+    let offset = if let Some(existing) = ctx.local_vars.get(name) {
+        existing.offset
+    } else {
+        let new_offset = ctx.current_var_index * 8;
+        ctx.current_var_index += slots;
+        ctx.local_vars.insert(
+            name.to_string(),
+            super::ctx::LocalVar { offset: new_offset, ty: ty.to_string() },
+        );
+        new_offset
+    };
+
+    if ty.starts_with('[') {
         return;
     }
-    let offset = ctx.current_var_index * 8;
-    if ty == "str" {
-        ctx.current_var_index += 2;
-    } else {
-        ctx.current_var_index += 1;
-    }
+
     if ty == "str" {
         match value {
             Expr::String(s) => {
@@ -37,20 +30,23 @@ pub fn emit_let(ctx: &mut Ctx, name: &str, ty: &str, value: &Expr) {
                 ctx.line(&format!("lea rax, [{}]", lit));
                 ctx.line(&format!("mov rdx, {}_len", lit));
             }
+            Expr::Ident(src_var) => {
+                if let Some(src_offset) = ctx.local_vars.get(src_var).map(|lv| lv.offset) {
+                    ctx.line(&format!("mov rax, [rbp - {}]", src_offset + 8));
+                    ctx.line(&format!("mov rdx, [rbp - {}]", src_offset + 16));
+                } else {
+                    ctx.line(&format!("lea rax, [{}]", src_var));
+                    ctx.line(&format!("mov rdx, {}_len", src_var));
+                }
+            }
             _ => emit_arg_to_reg(ctx, "rax", value),
         }
-    } else {
-        let target = if ty == "i32" { "eax" } else { "rax" };
-        emit_arg_to_reg(ctx, target, value);
-    }
-    ctx.local_vars.insert(name.to_string(), super::ctx::LocalVar {
-        offset,
-        ty: ty.to_string(),
-    });
-    let store_reg = if ty == "i32" { "eax" } else { "rax" };
-    ctx.line(&format!("mov [rbp - {}], {}", offset + 8, store_reg));
-    if ty == "str" {
+        ctx.line(&format!("mov [rbp - {}], rax", offset + 8));
         ctx.line(&format!("mov [rbp - {}], rdx", offset + 16));
+    } else {
+        let reg = reg_for_type("rax", ty);
+        emit_arg_to_reg(ctx, reg, value);
+        ctx.line(&format!("mov [rbp - {}], {}", offset + 8, reg));
     }
 }
 
@@ -113,9 +109,11 @@ pub fn emit_while(ctx: &mut Ctx, condition: &Expr, body: &[crate::parser::Stmt])
     ctx.line("cmp rax, 0");
     ctx.line(&format!("je {}", end_label));
 
+    ctx.break_labels.push(end_label.clone());
     for stmt in body {
         emit_stmt(ctx, stmt);
     }
+    ctx.break_labels.pop();
 
     ctx.line(&format!("jmp {}", start_label));
     ctx.label(&end_label);
@@ -148,9 +146,11 @@ pub fn emit_for(
         ctx.line(&format!("je {}", end_label));
     }
 
+    ctx.break_labels.push(end_label.clone());
     for stmt in body {
         emit_stmt(ctx, stmt);
     }
+    ctx.break_labels.pop();
 
     ctx.label(&step_label);
     if let Some(s) = step {
@@ -208,23 +208,70 @@ pub fn emit_stmt(ctx: &mut Ctx, stmt: &crate::parser::Stmt) {
         crate::parser::Stmt::While { condition, body } => {
             emit_while(ctx, condition, body);
         }
+        crate::parser::Stmt::InlineFor { item, collection, body } => {
+            if collection.is_empty() {
+                for s in body {
+                    emit_stmt(ctx, s);
+                }
+                return;
+            }
+            let items = ctx
+                .variadic_args
+                .get(collection)
+                .cloned()
+                .unwrap_or_else(|| panic!("[ERROR.CODEGEN]: unknown variadic collection `{}`", collection));
+
+            for expr_item in items {
+                for inner_stmt in body {
+                    let expanded = substitute_stmt(inner_stmt, item, &expr_item, ctx);
+                    emit_stmt(ctx, &expanded);
+                }
+            }
+        }
         crate::parser::Stmt::For { init, condition, step, body } => {
             emit_for(ctx, init.as_deref(), condition.as_ref(), step.as_deref(), body);
+        }
+        crate::parser::Stmt::IndexAssign { name, index, value } => {
+            let (base_offset, slots) = ctx
+                .local_vars
+                .get(name)
+                .map(|lv| (lv.offset, (super::abi::type_layout(&lv.ty).bytes + 7) / 8))
+                .unwrap_or_else(|| panic!("[ERROR.CODEGEN]: unknown array `{}`", name));
+            let bottom_offset = base_offset + slots * 8;
+
+            emit_arg_to_reg(ctx, "rcx", value);
+            emit_arg_to_reg(ctx, "rax", index);
+            ctx.line("movsxd rax, eax");
+            ctx.line(&format!("lea rdx, [rbp - {}]", bottom_offset));
+            ctx.line("mov byte [rdx + rax], cl");
+        }
+        crate::parser::Stmt::DerefAssign { name, value } => {
+            emit_arg_to_reg(ctx, "rax", value);
+            if let Some(lv) = ctx.local_vars.get(name) {
+                ctx.line(&format!("mov rdx, [rbp - {}]", lv.offset + 8));
+                ctx.line("mov [rdx], rax");
+            }
         }
         crate::parser::Stmt::Assign { name, value } => {
             if let Some(lv) = ctx.local_vars.get(name) {
                 let offset = lv.offset;
                 let ty = lv.ty.clone();
-                if ty == "i32" {
-                    emit_arg_to_reg(ctx, "eax", value);
-                    ctx.line(&format!("mov [rbp - {}], eax", offset + 8));
-                } else {
+                if ty == "str" {
                     emit_arg_to_reg(ctx, "rax", value);
                     ctx.line(&format!("mov [rbp - {}], rax", offset + 8));
+                    ctx.line(&format!("mov [rbp - {}], rdx", offset + 16));
+                } else {
+                    let reg = reg_for_type("rax", &ty);
+                    emit_arg_to_reg(ctx, reg, value);
+                    ctx.line(&format!("mov [rbp - {}], {}", offset + 8, reg));
                 }
             }
         }
-        crate::parser::Stmt::Break => {}
+        crate::parser::Stmt::Break => {
+            if let Some(lbl) = ctx.break_labels.last().cloned() {
+                ctx.line(&format!("jmp {}", lbl));
+            }
+        }
         crate::parser::Stmt::TargetBlock { target, stmts } => {
             let t_lower = target.to_lowercase();
             let matches = match ctx.platform {
@@ -237,5 +284,107 @@ pub fn emit_stmt(ctx: &mut Ctx, stmt: &crate::parser::Stmt) {
                 }
             }
         }
+    }
+}
+
+fn infer_expr_type(ctx: &Ctx, expr: &Expr) -> &'static str {
+    match expr {
+        Expr::String(_) => "str",
+        Expr::FloatNumber(_) => "f32",
+        Expr::IntegerNumber(_) | Expr::Index { .. } | Expr::FieldAccess { .. } => "i32",
+        Expr::AddrOf(name) => match ctx.lookup_var_type(name).as_deref() {
+            Some("str") => "*str",
+            Some("f32") => "*f32",
+            _ => "*i32",
+        },
+        Expr::Ident(name) => match ctx.lookup_var_type(name).as_deref() {
+            Some("str") => "str",
+            Some("f32") => "f32",
+            _ => "i32",
+        },
+        _ => "i32",
+    }
+}
+
+fn substitute_expr(expr: &Expr, target: &str, replacement: &Expr) -> Expr {
+    match expr {
+        Expr::Ident(name) if name == target => replacement.clone(),
+        Expr::Binary { op, left, right } => Expr::Binary {
+            op: op.clone(),
+            left: Box::new(substitute_expr(left, target, replacement)),
+            right: Box::new(substitute_expr(right, target, replacement)),
+        },
+        Expr::Call { name, args } => Expr::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| substitute_expr(a, target, replacement)).collect(),
+        },
+        Expr::FieldAccess { target: t, field } => Expr::FieldAccess {
+            target: Box::new(substitute_expr(t, target, replacement)),
+            field: field.clone(),
+        },
+        Expr::Index { target: t, index } => Expr::Index {
+            target: Box::new(substitute_expr(t, target, replacement)),
+            index: Box::new(substitute_expr(index, target, replacement)),
+        },
+        Expr::TypeOf(inner) => Expr::TypeOf(Box::new(substitute_expr(inner, target, replacement))),
+        other => other.clone(),
+    }
+}
+
+fn substitute_stmt(stmt: &crate::parser::Stmt, target: &str, replacement: &Expr, ctx: &Ctx) -> crate::parser::Stmt {
+    use crate::parser::Stmt;
+    match stmt {
+        Stmt::Call { name, args } => Stmt::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| substitute_expr(a, target, replacement)).collect(),
+        },
+        Stmt::Let { mutable, name, ty, value } => Stmt::Let {
+            mutable: *mutable,
+            name: name.clone(),
+            ty: ty.clone(),
+            value: substitute_expr(value, target, replacement),
+        },
+        Stmt::DerefAssign { name, value } => {
+            let new_val = substitute_expr(value, target, replacement);
+            if name == target {
+                if let Expr::AddrOf(var_name) = replacement {
+                    return Stmt::Assign { name: var_name.clone(), value: new_val };
+                }
+            }
+            Stmt::DerefAssign { name: name.clone(), value: new_val }
+        }
+        Stmt::Assign { name, value } => Stmt::Assign {
+            name: name.clone(),
+            value: substitute_expr(value, target, replacement),
+        },
+        Stmt::Return(val) => Stmt::Return(val.as_ref().map(|v| substitute_expr(v, target, replacement))),
+        Stmt::If { condition, then_body, else_body } => {
+            let cond = substitute_expr(condition, target, replacement);
+            if let Expr::Binary { op: crate::parser::BinaryOp::Eq, left, right } = &cond {
+                if let (Expr::TypeOf(inner), Expr::String(expected_ty)) = (left.as_ref(), right.as_ref()) {
+                    let actual_ty = infer_expr_type(ctx, inner);
+                    let chosen_raw = if actual_ty == expected_ty {
+                        then_body
+                    } else {
+                        else_body.as_deref().unwrap_or(&[])
+                    };
+                    let chosen = chosen_raw
+                        .iter()
+                        .map(|s| substitute_stmt(s, target, replacement, ctx))
+                        .collect();
+                    return Stmt::InlineFor {
+                        item: String::new(),
+                        collection: String::new(),
+                        body: chosen,
+                    };
+                }
+            }
+            Stmt::If {
+                condition: cond,
+                then_body: then_body.iter().map(|s| substitute_stmt(s, target, replacement, ctx)).collect(),
+                else_body: else_body.as_ref().map(|b| b.iter().map(|s| substitute_stmt(s, target, replacement, ctx)).collect()),
+            }
+        }
+        other => other.clone(),
     }
 }

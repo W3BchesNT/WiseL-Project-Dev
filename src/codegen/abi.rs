@@ -1,6 +1,5 @@
 use super::ctx::TargetPlatform;
 
-// [ABI] RU: Регистр аргумента по слоту; None — аргумент уходит на стек
 pub fn abi_arg_reg(platform: TargetPlatform, slot: usize) -> Option<&'static str> {
     let regs: &'static [&'static str] = match platform {
         TargetPlatform::Linux => &["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
@@ -49,4 +48,56 @@ pub fn reg16(reg: &str) -> &str {
 
 pub fn reg8(reg: &str) -> &str {
     REGS.iter().find(|r| r.r64 == reg || r.r32 == reg || r.r16 == reg).map(|r| r.r8).unwrap_or(reg)
+}
+
+pub struct TypeLayout {
+    pub bytes: usize,
+    pub signed: bool,
+    pub mem_prefix: &'static str,
+}
+
+pub fn type_layout(ty: &str) -> TypeLayout {
+    if ty.starts_with('[') && ty.ends_with(']') {
+        let inner = &ty[1..ty.len() - 1];
+        if let Some((elem_ty, len_str)) = inner.split_once(';') {
+            let elem_bytes = type_layout(elem_ty.trim()).bytes;
+            let count = len_str.trim().parse::<usize>().unwrap_or(1);
+            return TypeLayout {
+                bytes: elem_bytes * count,
+                signed: false,
+                mem_prefix: "byte",
+            };
+        }
+    }
+    match ty {
+        "i8" => TypeLayout { bytes: 1, signed: true, mem_prefix: "byte" },
+
+        "u8" | "bool" => TypeLayout { bytes: 1, signed: false, mem_prefix: "byte" },
+        "i16" => TypeLayout { bytes: 2, signed: true, mem_prefix: "word" },
+        "u16" => TypeLayout { bytes: 2, signed: false, mem_prefix: "word" },
+        "i32" | "f32" => TypeLayout { bytes: 4, signed: true, mem_prefix: "dword" },
+        "u32" => TypeLayout { bytes: 4, signed: false, mem_prefix: "dword" },
+        "i64" | "isize" => TypeLayout { bytes: 8, signed: true, mem_prefix: "qword" },
+        "u64" | "usize" => TypeLayout { bytes: 8, signed: false, mem_prefix: "qword" },
+        "str" | "string" => TypeLayout { bytes: 16, signed: false, mem_prefix: "qword" },
+        _ => TypeLayout { bytes: 8, signed: true, mem_prefix: "qword" },
+    }
+}
+
+pub fn reg_for_type<'a>(reg: &'a str, ty: &str) -> &'a str {
+    match type_layout(ty).bytes {
+        1 => reg8(reg),
+        2 => reg16(reg),
+        4 => reg32(reg),
+        _ => reg64(reg),
+    }
+}
+
+pub fn mov_from_rax(target_reg: &str) -> Option<String> {
+    if target_reg == "rax" || target_reg == "eax" {
+        return None;
+    }
+    let is_32 = REGS.iter().any(|r| r.r32 == target_reg);
+    let src = if is_32 { "eax" } else { "rax" };
+    Some(format!("mov {}, {}", target_reg, src))
 }

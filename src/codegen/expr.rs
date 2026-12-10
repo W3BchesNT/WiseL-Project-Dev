@@ -1,15 +1,11 @@
 use crate::parser::Expr;
 use super::ctx::Ctx;
-use super::abi::{reg32, reg64};
+use super::abi::{reg32, reg64, reg_for_type, mov_from_rax, type_layout};
 use super::call::emit_call;
 
-// [EXPR] RU: Приведение аргумента inline-вызова к ASM-Операнду с проверкой типа параметра.
 pub fn resolve_arg(ctx: &mut Ctx, arg: &Expr, param_ty: &str, func_name: &str) -> String {
     let size_prefix = |ty: &str| -> &'static str {
-        match ty {
-            "i32" | "u32" | "f32" => "dword",
-            _ => "qword",
-        }
+        type_layout(ty).mem_prefix
     };
 
     match (param_ty, arg) {
@@ -46,38 +42,34 @@ pub fn resolve_arg(ctx: &mut Ctx, arg: &Expr, param_ty: &str, func_name: &str) -
             other
         ),
 
-        ("i32", Expr::IntegerNumber(n)) => n.to_string(),
-        ("i32", Expr::Ident(name)) => {
+        (pty, Expr::IntegerNumber(n)) if matches!(pty, "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "isize" | "usize" | "bool") => {
+            n.to_string()
+        }
+        (pty, Expr::Ident(name)) if matches!(pty, "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "isize" | "usize" | "bool") => {
             match ctx.lookup_var_type(name) {
-                Some(ty) if ty == "i32" => {
+                Some(ty) => {
+                    let layout = type_layout(&ty);
                     if let Some(lv) = ctx.local_vars.get(name) {
-                        format!("dword [rbp - {}]", lv.offset + 8)
+                        format!("{} [rbp - {}]", layout.mem_prefix, lv.offset + 8)
                     } else {
-                        format!("dword [{}]", name)
+                        format!("{} [{}]", layout.mem_prefix, name)
                     }
                 }
-                Some(ty) => panic!(
-                    "[ERROR.CODEGEN]: variable `{}` has type `{}`, expected `i32`",
-                    name, ty
-                ),
                 None => panic!("[ERROR.CODEGEN]: unknown variable `{}`", name),
             }
         }
-        ("i32", other) => panic!(
-            "[ERROR.CODEGEN]: parameter of type `i32` expects an integer, got {:?}",
-            other
-        ),
 
         (_, other) => panic!("[ERROR.CODEGEN]: unsupported argument type: {:?}", other),
     }
 }
 
-// [EXPR] RU: Загружаем выражение в целевой регистр (rax, rcx, ...).
 pub fn emit_arg_to_reg(ctx: &mut Ctx, target_reg: &str, arg: &Expr) {
     match arg {
         Expr::Binary { op, left, right } => {
             emit_binary(ctx, op, left, right);
-            ctx.line(&format!("mov {}, rax", target_reg));
+            if let Some(instr) = mov_from_rax(target_reg) {
+                ctx.line(&instr);
+            }
         }
         Expr::FloatNumber(_n) => {}
         Expr::IntegerNumber(n) => ctx.line(&format!("mov {}, {}", target_reg, n)),
@@ -86,36 +78,99 @@ pub fn emit_arg_to_reg(ctx: &mut Ctx, target_reg: &str, arg: &Expr) {
         ),
         Expr::Call { name, args } => {
             emit_call(ctx, name, args);
-            if target_reg == "rax" {
-                return;
+            if let Some(instr) = mov_from_rax(target_reg) {
+                ctx.line(&instr);
             }
-            let src = if target_reg.starts_with('e') || target_reg.ends_with('d') {
-                "eax"
-            } else {
-                "rax"
-            };
-            ctx.line(&format!("mov {}, {}", target_reg, src));
         }
         Expr::Ident(s) => {
-            if let Some(lv) = ctx.local_vars.get(s) {
-                let offset = lv.offset;
-                let reg = if lv.ty == "i32" {
-                    reg32(reg64(target_reg))
-                } else {
-                    reg64(target_reg)
-                };
-                ctx.line(&format!("mov {}, [rbp - {}]", reg, offset + 8));
+            let (mem_addr, ty) = if let Some(lv) = ctx.local_vars.get(s) {
+                (format!("[rbp - {}]", lv.offset + 8), lv.ty.clone())
             } else {
-                ctx.line(&format!("mov {}, [{}]", reg32(target_reg), s));
+                let g_ty = ctx.globals.get(s).cloned().unwrap_or_else(|| "i32".to_string());
+                (format!("[{}]", s), g_ty)
+            };
+            let layout = type_layout(&ty);
+            let r64 = reg64(target_reg);
+            let r32 = reg32(r64);
+            match layout.bytes {
+                1 | 2 => {
+                    let ext = if layout.signed { "movsx" } else { "movzx" };
+                    let dst = if layout.signed { r64 } else { r32 };
+                    ctx.line(&format!("{} {}, {} {}", ext, dst, layout.mem_prefix, mem_addr));
+                }
+                4 => {
+                    if layout.signed {
+                        ctx.line(&format!("movsxd {}, dword {}", r64, mem_addr));
+                    } else {
+                        ctx.line(&format!("mov {}, dword {}", r32, mem_addr));
+                    }
+                }
+                _ => {
+                    ctx.line(&format!("mov {}, qword {}", r64, mem_addr));
+                }
             }
         }
+        Expr::FieldAccess { target, field } => {
+            if let Expr::Ident(var_name) = target.as_ref() {
+                if field == "len" {
+                    let r64 = reg64(target_reg);
+                    if let Some(lv) = ctx.local_vars.get(var_name) {
+                        let len_offset = lv.offset + 16;
+                        ctx.line(&format!("mov {}, [rbp - {}]", r64, len_offset));
+                        if target_reg != r64 {
+                            ctx.line(&format!("mov {}, {}", target_reg, reg32(r64)));
+                        }
+                    } else {
+                        ctx.line(&format!("mov {}, {}_len", r64, var_name));
+                    }
+                    return;
+                }
+            }
+            panic!("[ERROR.CODEGEN]: unsupported field access `.{}`", field);
+        }
+        Expr::Index { target, index } => {
+            emit_arg_to_reg(ctx, "rax", index);
+            ctx.line("movsxd rax, eax");
+            if let Expr::Ident(var_name) = target.as_ref() {
+                if let Some(lv) = ctx.local_vars.get(var_name) {
+                    ctx.line(&format!("mov rdx, [rbp - {}]", lv.offset + 8));
+                } else {
+                    ctx.line(&format!("lea rdx, [{}]", var_name));
+                }
+                let r32 = reg32(reg64(target_reg));
+                ctx.line(&format!("movzx {}, byte [rdx + rax]", r32));
+                if target_reg != r32 {
+                    ctx.line(&format!("mov {}, {}", target_reg, reg64(r32)));
+                }
+                return;
+            }
+            panic!("[ERROR.CODEGEN]: unsupported index target");
+        }
+        Expr::Slice { .. } => panic!("[ERROR.CODEGEN]: slice can only be passed as a str argument"),
+        Expr::AddrOf(var_name) => {
+            if let Some(lv) = ctx.local_vars.get(var_name) {
+                ctx.line(&format!("lea {}, [rbp - {}]", reg64(target_reg), lv.offset + 8));
+            } else {
+                ctx.line(&format!("lea {}, [{}]", reg64(target_reg), var_name));
+            }
+        }
+        Expr::TypeOf(_) => panic!("[ERROR.CODEGEN]: @type_of can only be used inside inline for"),
     }
 }
 
-// [EXPR] RU: Генарато бенарных операций:
 pub fn emit_binary(ctx: &mut Ctx, op: &crate::parser::BinaryOp, left: &Expr, right: &Expr) {
     emit_arg_to_reg(ctx, "rax", left);
-    emit_arg_to_reg(ctx, "rcx", right);
+    let right_is_complex = matches!(
+        right,
+        Expr::Binary { .. } | Expr::Call { .. } | Expr::Index { .. }
+    );
+    if right_is_complex {
+        ctx.line("push rax");
+        emit_arg_to_reg(ctx, "rcx", right);
+        ctx.line("pop rax");
+    } else {
+        emit_arg_to_reg(ctx, "rcx", right);
+    }
 
     match op {
         crate::parser::BinaryOp::Add => ctx.line("add rax, rcx"),
@@ -154,7 +209,6 @@ pub fn emit_binary(ctx: &mut Ctx, op: &crate::parser::BinaryOp, left: &Expr, rig
     }
 }
 
-// [SRC_MAP] RU: Восстановление исходного кода из Expr для комментариев
 pub fn expr_src(e: &crate::parser::Expr) -> String {
     use crate::parser::Expr;
     match e {
@@ -184,6 +238,19 @@ pub fn expr_src(e: &crate::parser::Expr) -> String {
         Expr::Call { name, args } => {
             let a: Vec<String> = args.iter().map(expr_src).collect();
             format!("{}({})", name, a.join(", "))
+        }
+        Expr::FieldAccess { target, field } => {
+            format!("{}.{}", expr_src(target), field)
+        }
+        Expr::Index { target, index } => {
+            format!("{}[{}]", expr_src(target), expr_src(index))
+        }
+        Expr::Slice { target, start, end } => {
+            format!("{}[{}..{}]", expr_src(target), expr_src(start), expr_src(end))
+        }
+        Expr::AddrOf(var_name) => format!("&{}", var_name),
+        Expr::TypeOf(inner) => {
+            format!("@type_of({})", expr_src(inner))
         }
     }
 }

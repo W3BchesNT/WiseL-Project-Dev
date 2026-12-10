@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use crate::parser::{ASTNode, Expr};
 use super::ctx::StringLiterals;
 
-// [DATA] RU: Генератор include директив
 pub fn emit_includes(asm: &mut String, ast: &[ASTNode]) {
     for node in ast {
         if let ASTNode::IncludeInc(inc) = node {
@@ -11,7 +10,6 @@ pub fn emit_includes(asm: &mut String, ast: &[ASTNode]) {
     }
 }
 
-// [DATA] RU: Генератор WSTR с поддержкой \n через , 13, 10
 pub fn emit_wstr(asm: &mut String, name: &str, val: &str) {
     if !val.contains('\n') {
         asm.push_str(&format!("    WSTR {}, '{}'\n", name, val));
@@ -29,7 +27,6 @@ pub fn emit_wstr(asm: &mut String, name: &str, val: &str) {
     asm.push('\n');
 }
 
-// [DATA] RU: Генератор data_block:
 pub fn emit_data(asm: &mut String, ast: &[ASTNode], globals: &mut HashMap<String, String>, strings: &StringLiterals) {
     for node in ast {
         match node {
@@ -68,7 +65,6 @@ pub fn emit_data(asm: &mut String, ast: &[ASTNode], globals: &mut HashMap<String
     }
 }
 
-// [DATA] RU: Генератор import_block
 pub fn emit_imports(asm: &mut String, ast: &[ASTNode]) {
     asm.push_str("import_block\n");
     let mut merged: Vec<(&String, Vec<&String>)> = Vec::new();

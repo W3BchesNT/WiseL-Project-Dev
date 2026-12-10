@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use crate::parser::Expr;
+
 
 #[derive(Debug, Clone)]
 pub struct FuncInfo {
@@ -50,6 +52,8 @@ pub struct Ctx<'a> {
     pub functions: &'a [FuncInfo],
     pub platform: TargetPlatform,
     pub globals: &'a HashMap<String, String>,
+    pub variadic_args: HashMap<String, Vec<Expr>>,
+    pub break_labels: Vec<String>,
 }
 
 impl<'a> Ctx<'a> {

@@ -1,6 +1,6 @@
 use crate::parser::{ASTNode, Stmt};
 use super::ctx::{Ctx, LocalVar};
-use super::abi::{abi_arg_reg, reg32};
+use super::abi::{abi_arg_reg, reg_for_type};
 use super::stmt::emit_stmt;
 
 // [FUNC] RU: Подсчёт количества локальных переменных для выделения стека
@@ -8,7 +8,7 @@ pub fn count_local_vars(stmts: &[Stmt]) -> usize {
     let mut n = 0;
     for s in stmts {
         match s {
-            Stmt::Let { ty, .. } => n += if ty == "str" { 2 } else { 1 },
+            Stmt::Let { ty, .. } => n += (super::abi::type_layout(ty).bytes + 7) / 8,
             Stmt::If { then_body, else_body, .. } => {
                 n += count_local_vars(then_body);
                 if let Some(e) = else_body { n += count_local_vars(e); }
@@ -25,7 +25,6 @@ pub fn count_local_vars(stmts: &[Stmt]) -> usize {
     n
 }
 
-// [FUNC] RU: Генератор тела функции
 pub fn push_func_body(ctx: &mut Ctx, stmts: &[Stmt], params: &[(String, String)]) {
     ctx.local_vars.clear();
     ctx.current_var_index = 0;
@@ -60,16 +59,14 @@ pub fn push_func_body(ctx: &mut Ctx, stmts: &[Stmt], params: &[(String, String)]
             offset,
             ty: pty.clone(),
         });
-        if pty == "i32" {
-            ctx.line(&format!("mov [rbp - {}], {}", offset + 8, reg32(ptr_reg)));
-            slot += 1;
-        } else if pty == "str" {
+        if pty == "str" {
             let len_reg = abi_arg_reg(ctx.platform, slot + 1).unwrap_or("rax");
             ctx.line(&format!("mov [rbp - {}], {}", offset + 8, ptr_reg));
             ctx.line(&format!("mov [rbp - {}], {}", offset + 16, len_reg));
             slot += 2;
         } else {
-            ctx.line(&format!("mov [rbp - {}], {}", offset + 8, ptr_reg));
+            let reg = reg_for_type(ptr_reg, pty);
+            ctx.line(&format!("mov [rbp - {}], {}", offset + 8, reg));
             slot += 1;
         }
     }
@@ -85,11 +82,10 @@ pub fn push_func_body(ctx: &mut Ctx, stmts: &[Stmt], params: &[(String, String)]
     ctx.raw("    ret\n");
 }
 
-// [FUNC] RU: Генератор функций: main -> entry; пользовательские через fn_{name}
 pub fn emit_all_funcs(ctx: &mut Ctx, ast: &[ASTNode]) {
     for node in ast {
         if let ASTNode::Func { name, body, params, is_inline } = node {
-            if *is_inline {
+            if *is_inline || params.iter().any(|(_, ty)| ty == "...") {
                 continue;
             }
             ctx.current_func = name.clone();
